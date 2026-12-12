@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
+import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V15.05
+import { findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty } from './vocabEvaluation.js' // 🆕 V15.05
 
         const FAMILIES = ["Noun", "Adjective", "Adverb", "Verb", "Phrasal Verb", "Preposition", "Idiom", "Chunk"];
         const DIFFICULTIES = ["Passive", "Emerging", "Active"];
@@ -94,6 +96,25 @@ import React, { useState, useEffect, useRef, useMemo } from 'react'
             const [voiceStatus, setVoiceStatus] = useState('idle'); // idle | starting | listening | thinking | speaking
             const [voiceHistory, setVoiceHistory] = useState([]);
             const [voiceLiveTranscript, setVoiceLiveTranscript] = useState('');
+            // 🆕 V15.05: Gemini Live conversation + post-session evaluation
+            const DEFAULT_TUTOR_PROMPT = `You are a friendly British English tutor helping a Spanish speaker prepare for the Cambridge C1 Advanced exam. Have a natural spoken conversation with me, but lead it so that I have to use the words and expressions listed below myself.
+
+- Mainly ask me direct questions that invite me to use a specific word.
+- Sometimes give me the meaning or a definition (without saying the word) so I can work out which word or expression you are looking for.
+- When I use a word wrongly, or make a clear grammar mistake, correct me briefly and naturally, then carry on.
+- Keep your turns short and conversational. Let me do most of the talking.
+- Work through the words gradually and do not repeat the same one too often.`;
+            const [tutorPrompt, setTutorPrompt] = useState(localStorage.getItem('tutor_prompt') || DEFAULT_TUTOR_PROMPT);
+            const [geminiLiveVoice, setGeminiLiveVoice] = useState(localStorage.getItem('gemini_live_voice') || '');
+            const [showLiveModal, setShowLiveModal] = useState(false);
+            const [liveFilter, setLiveFilter] = useState('favourites');
+            const [liveStatus, setLiveStatus] = useState('idle'); // idle | loading | connecting | listening | speaking | reconnecting
+            const [liveTranscript, setLiveTranscript] = useState([]);
+            const [liveError, setLiveError] = useState('');
+            const [liveEval, setLiveEval] = useState(null); // null | { loading, error, rows: [...] }
+            const liveSessionRef = useRef(null);
+            const liveWordsRef = useRef([]);
+            const liveScrollRef = useRef(null);
             const [showDictionaryModal, setShowDictionaryModal] = useState(false); // 🆕 V11.55: Dictionary modal
             const [selectedWordForDict, setSelectedWordForDict] = useState(''); // 🆕 V11.55: Selected word for dictionary
             const [editingWord, setEditingWord] = useState(null);
@@ -313,6 +334,167 @@ import React, { useState, useEffect, useRef, useMemo } from 'react'
                 window.speechSynthesis.cancel();
                 setVoiceStatus('idle');
                 setShowVoiceModal(false);
+            }
+
+            // 🆕 V15.05: ---------- Talk to me with Gemini Live ----------
+            async function loadPracticeWords(filter) {
+                let query = supabase.from('vocabulary_v4').select('id, vocabulary, synonyms, context, family, difficulty').is('deleted_at', null);
+                if (filter === 'favourites') query = query.in('favourite', [1, 2]);
+                else if (filter === 'top_favourites') query = query.eq('favourite', 2);
+                else if (filter === 'passive') query = query.eq('difficulty', 'Passive');
+                else if (filter === 'emerging') query = query.eq('difficulty', 'Emerging');
+                const { data, error } = await query;
+                if (error || !data) return [];
+                // Fisher-Yates shuffle, then up to 30 words
+                const arr = [...data];
+                for (let i = arr.length - 1; i > 0; i--) {
+                    const j = Math.floor(Math.random() * (i + 1));
+                    [arr[i], arr[j]] = [arr[j], arr[i]];
+                }
+                return arr.slice(0, 30);
+            }
+
+            async function startLiveSession(filter) {
+                if (!supabase) return;
+                if (!geminiApiKey.trim()) {
+                    setLiveError('A Gemini API key is required. Add it in Settings (⚙️).');
+                    return;
+                }
+                setLiveError('');
+                setLiveTranscript([]);
+                setLiveEval(null);
+                setLiveStatus('loading');
+
+                const words = await loadPracticeWords(filter);
+                if (words.length === 0) {
+                    setLiveStatus('idle');
+                    setLiveError('No words found for this selection.');
+                    return;
+                }
+                liveWordsRef.current = words;
+
+                const wordList = words.map(w => {
+                    const parts = [];
+                    if (w.family) parts.push(`(${w.family})`);
+                    if (w.synonyms) parts.push(`synonyms: ${w.synonyms}`);
+                    if (w.context) parts.push(`e.g. "${w.context}"`);
+                    return `• ${w.vocabulary}${parts.length ? ' — ' + parts.join(' | ') : ''}`;
+                }).join('\n');
+
+                // The closing rule is added in code, not left to the editable prompt: the voice model
+                // must never grade the learner — the app does that from the transcript afterwards.
+                const systemPrompt = `${(tutorPrompt || DEFAULT_TUTOR_PROMPT).trim()}
+
+WORDS AND EXPRESSIONS TO PRACTISE (${words.length}):
+${wordList}
+
+IMPORTANT: Never give a final evaluation, score or list of which words I used correctly or incorrectly. The app produces that summary from the transcript when I press Stop. If I ask how I did, say the summary will appear when I stop the session. Start the conversation yourself.`;
+
+                const session = new GeminiLiveSession({
+                    apiKey: geminiApiKey.trim(),
+                    systemPrompt,
+                    voiceName: geminiLiveVoice,
+                    onStatus: st => setLiveStatus(st),
+                    onTranscript: t => setLiveTranscript(t),
+                    onError: msg => setLiveError(msg)
+                });
+                liveSessionRef.current = session;
+                await session.start();
+            }
+
+            function stopLiveSession({ evaluate = true } = {}) {
+                const session = liveSessionRef.current;
+                liveSessionRef.current = null;
+                const transcript = session ? session.stop() : liveTranscript;
+                setLiveStatus('idle');
+                if (evaluate && transcript.some(t => t.role === 'user')) {
+                    runLiveEvaluation(transcript, liveWordsRef.current);
+                }
+            }
+
+            function closeLiveModal() {
+                if (liveSessionRef.current) stopLiveSession({ evaluate: false });
+                setShowLiveModal(false);
+                setLiveEval(null);
+                setLiveError('');
+                setLiveTranscript([]);
+            }
+
+            async function runLiveEvaluation(transcript, words) {
+                setLiveEval({ loading: true, rows: [] });
+
+                // Step 1 — code decides which words were used at all (user turns only)
+                const usages = findUsages(transcript, words);
+                const found = words
+                    .filter(w => (usages.get(w.vocabulary) || []).length > 0)
+                    .map(w => ({ ...w, sentences: usages.get(w.vocabulary) }));
+
+                // Step 2 — a text model judges only the words that code found
+                let judged = [];
+                let judgeError = '';
+                if (found.length > 0) {
+                    const prompt = buildJudgePrompt(found);
+                    let parsed = null;
+                    try {
+                        if (geminiApiKey.trim()) {
+                            const raw = await callGemini(geminiApiKey.trim(), null, prompt, 'Talk evaluation', { maxOutputTokens: 3000, temperature: 0, json: true });
+                            parsed = parseLooseJson(raw);
+                        }
+                    } catch (e) {
+                        console.warn('[Talk evaluation] Gemini failed, trying Groq', e);
+                    }
+                    if (!parsed && groqApiKey.trim()) {
+                        try {
+                            parsed = await callGroqWithFallback(groqApiKey.trim(), [
+                                { role: 'system', content: 'You are a strict examiner. Reply ONLY with valid JSON.' },
+                                { role: 'user', content: prompt }
+                            ], 3000);
+                        } catch (e) {
+                            judgeError = e.message;
+                        }
+                    }
+                    if (!parsed) judgeError = judgeError || 'The AI judgement failed.';
+                    const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.items) ? parsed.items : []);
+                    // Step 3 — keep only judgements whose quote really exists in the transcript
+                    judged = verifyJudgements(found, list);
+                }
+
+                const judgedById = new Map(judged.map(j => [j.id, j]));
+                const rows = words.map(w => {
+                    const j = judgedById.get(w.id);
+                    const verdict = j ? j.verdict : 'not_used';
+                    const proposed = proposeDifficulty(w.difficulty, verdict);
+                    return {
+                        id: w.id,
+                        vocabulary: w.vocabulary,
+                        current: w.difficulty || null,
+                        verdict,
+                        quote: j ? j.quote : '',
+                        note: j ? j.note : '',
+                        proposed,
+                        // pre-ticked only when the level actually changes
+                        apply: !!proposed && proposed !== (w.difficulty || null)
+                    };
+                });
+                const order = { correct: 0, incorrect: 1, guessed: 2, unverified: 3, not_used: 4 };
+                rows.sort((a, b) => order[a.verdict] - order[b.verdict]);
+                setLiveEval({ loading: false, rows, error: judgeError, transcript });
+            }
+
+            async function applyLiveEvaluation() {
+                if (!liveEval || !supabase) return;
+                const changes = liveEval.rows.filter(r => r.apply && r.proposed && r.proposed !== r.current);
+                setLiveEval(prev => ({ ...prev, saving: true }));
+                let failed = 0;
+                for (const r of changes) {
+                    const { error } = await supabase.from('vocabulary_v4').update({ difficulty: r.proposed }).eq('id', r.id);
+                    if (error) { failed++; console.error('[Talk evaluation] update failed', r.vocabulary, error); }
+                }
+                setWords(prev => prev.map(w => {
+                    const c = changes.find(r => r.id === w.id);
+                    return c ? { ...w, difficulty: c.proposed } : w;
+                }));
+                setLiveEval(prev => ({ ...prev, saving: false, saved: changes.length - failed, failed }));
             }
 
             async function openTalkToMe(filter) {
@@ -944,6 +1126,12 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const voiceRunningRef = useRef(false);
             const voiceRecognitionRef = useRef(null);
             const voiceScrollRef = useRef(null);
+            // 🆕 V15.05: keep the live transcript scrolled to the latest turn
+            useEffect(() => {
+                if (liveScrollRef.current) liveScrollRef.current.scrollTop = liveScrollRef.current.scrollHeight;
+            }, [liveTranscript]);
+            // 🆕 V15.05: never leave the microphone open if the app unmounts
+            useEffect(() => () => { if (liveSessionRef.current) liveSessionRef.current.stop(); }, []);
             const [showImproveModal, setShowImproveModal] = useState(false);
             const [improveData, setImproveData] = useState(null);
             const [showMergeModal, setShowMergeModal] = useState(false);
@@ -6399,7 +6587,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.04</span>
+                                        English Booster <span className="version-text">v15.05</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -6438,7 +6626,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         <div className="border-l border-white/10 pl-2 lg:pl-3 ml-1 flex items-center gap-1.5 lg:gap-2">
                                             {/* Talk to me */}
                                             <button
-                                                onClick={() => talkToMeMethod === 'builtin' ? setShowVoiceModal(true) : setShowTalkToMeModal(true)}
+                                                onClick={() => talkToMeMethod === 'builtin' ? setShowVoiceModal(true) : talkToMeMethod === 'gemini_live' ? setShowLiveModal(true) : setShowTalkToMeModal(true)}
                                                 className="p-2 lg:px-3 lg:py-2 rounded-lg bg-teal-600/20 border border-teal-500/30 text-teal-400 hover:bg-teal-600/30 transition-colors flex items-center gap-1.5"
                                                 title="Talk to me — practice vocabulary"
                                             >
@@ -7008,7 +7196,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     
                                     <div>
                                         <label className="text-[10px] uppercase font-black text-slate-500 mb-2 block tracking-widest">Talk to me — Method</label>
-                                        <div className="flex gap-3">
+                                        <div className="flex flex-wrap gap-3">
                                             <button
                                                 onClick={() => { setTalkToMeMethod('chatgpt'); localStorage.setItem('talk_to_me_method', 'chatgpt'); }}
                                                 className={`flex-1 py-3 rounded-xl font-bold text-sm transition-all ${talkToMeMethod === 'chatgpt' ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'}`}
@@ -7017,8 +7205,48 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 onClick={() => { setTalkToMeMethod('builtin'); localStorage.setItem('talk_to_me_method', 'builtin'); }}
                                                 className={`flex-1 py-3 rounded-xl font-bold text-sm transition-all ${talkToMeMethod === 'builtin' ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'}`}
                                             >🎙️ Built-in Voice</button>
+                                            <button
+                                                onClick={() => { setTalkToMeMethod('gemini_live'); localStorage.setItem('talk_to_me_method', 'gemini_live'); }}
+                                                className={`flex-1 py-3 rounded-xl font-bold text-sm transition-all ${talkToMeMethod === 'gemini_live' ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'}`}
+                                            >✨ Gemini Live</button>
                                         </div>
-                                        <p className="text-xs text-slate-500 mt-2">ChatGPT opens a browser tab. Built-in uses Groq AI + Web Speech API (requires Groq key).</p>
+                                        <p className="text-xs text-slate-500 mt-2">ChatGPT opens a browser tab. Built-in uses Groq AI + Web Speech API (requires Groq key). Gemini Live is a real-time conversation you can interrupt, with a summary at the end (requires Gemini key).</p>
+                                        {talkToMeMethod === 'gemini_live' && (
+                                            <div className="mt-4 space-y-4">
+                                                <div>
+                                                    <label className="text-[10px] uppercase font-black text-slate-500 mb-2 block tracking-widest">Tutor prompt</label>
+                                                    <textarea
+                                                        value={tutorPrompt}
+                                                        onChange={e => { setTutorPrompt(e.target.value); localStorage.setItem('tutor_prompt', e.target.value); }}
+                                                        rows="8"
+                                                        className="w-full p-4 rounded-xl text-xs font-mono"
+                                                    />
+                                                    <div className="flex items-center gap-2 mt-2">
+                                                        <p className="text-xs text-slate-500 flex-1">How the voice tutor should behave. The word list is added automatically, and the tutor is always told not to grade you — the app does that from the transcript.</p>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => { setTutorPrompt(DEFAULT_TUTOR_PROMPT); localStorage.removeItem('tutor_prompt'); }}
+                                                            className="px-3 py-1.5 text-xs font-bold rounded-lg bg-slate-800 border border-white/10 text-slate-400 hover:text-white whitespace-nowrap"
+                                                        >↺ Default</button>
+                                                    </div>
+                                                </div>
+                                                <div>
+                                                    <label className="text-[10px] uppercase font-black text-slate-500 mb-2 block tracking-widest">Gemini voice</label>
+                                                    <input
+                                                        type="text"
+                                                        list="gemini-voice-options"
+                                                        value={geminiLiveVoice}
+                                                        onChange={e => { const v = e.target.value.trim(); setGeminiLiveVoice(v); localStorage.setItem('gemini_live_voice', v); }}
+                                                        placeholder="Leave empty for the default voice"
+                                                        className="w-full p-4 rounded-xl text-sm font-mono"
+                                                    />
+                                                    <datalist id="gemini-voice-options">
+                                                        {['Bodi', 'Puck', 'Kore', 'Charon', 'Aoede', 'Zephyr', 'Fenrir', 'Leda', 'Orus'].map(v => <option key={v} value={v} />)}
+                                                    </datalist>
+                                                    <p className="text-xs text-slate-500 mt-2">Type the name of a voice you liked in Google AI Studio (e.g. Bodi). Model: {GEMINI_LIVE_MODEL}.</p>
+                                                </div>
+                                            </div>
+                                        )}
                                     </div>
 
                                     <div className="grid grid-cols-2 gap-4">
@@ -11499,6 +11727,162 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                         </div>
                     )}
 
+                    {/* 🆕 V15.05: Gemini Live conversation + evaluation */}
+                    {showLiveModal && (
+                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-4 backdrop-blur-md">
+                            <div className="glass-card p-8 rounded-[2.5rem] w-full max-w-2xl flex flex-col gap-5" style={{maxHeight: '92vh'}}>
+                                <div className="flex justify-between items-center">
+                                    <h2 className="text-2xl font-black main-gradient uppercase italic">✨ Gemini Live</h2>
+                                    <button onClick={closeLiveModal} className="text-slate-400 hover:text-white text-3xl">&times;</button>
+                                </div>
+
+                                {liveError && (
+                                    <div className="p-3 rounded-xl text-sm bg-red-900/30 border border-red-500/40 text-red-300">⚠️ {liveError}</div>
+                                )}
+
+                                {liveEval ? (
+                                    /* ---------- summary ---------- */
+                                    <div className="flex flex-col gap-4" style={{minHeight: 0}}>
+                                        {liveEval.loading ? (
+                                            <div className="text-center py-8 text-yellow-300 font-bold animate-pulse">🔎 Checking the transcript...</div>
+                                        ) : (
+                                            <>
+                                                <p className="text-sm text-slate-400">
+                                                    Words were detected by searching what <b>you</b> actually said. Only those were judged by AI, and every verdict quotes your own sentence. Nothing is saved until you confirm.
+                                                </p>
+                                                {liveEval.error && (
+                                                    <div className="p-3 rounded-xl text-xs bg-orange-900/30 border border-orange-500/40 text-orange-300">The AI judgement failed ({liveEval.error}). Words you said are marked as unverified and no change is proposed.</div>
+                                                )}
+                                                <div className="overflow-y-auto flex flex-col gap-2 custom-scroll pr-1" style={{maxHeight: '50vh'}}>
+                                                    {liveEval.rows.map((r, idx) => {
+                                                        const badge = {
+                                                            correct:    ['✅ Used correctly', 'text-green-300 border-green-500/40 bg-green-900/20'],
+                                                            incorrect:  ['❌ Used incorrectly', 'text-red-300 border-red-500/40 bg-red-900/20'],
+                                                            guessed:    ['💡 Recognised (no sentence)', 'text-yellow-300 border-yellow-500/40 bg-yellow-900/20'],
+                                                            unverified: ['❔ Unverified', 'text-orange-300 border-orange-500/40 bg-orange-900/20'],
+                                                            not_used:   ['— Not used', 'text-slate-500 border-slate-700 bg-slate-800/40']
+                                                        }[r.verdict];
+                                                        const changeable = r.verdict !== 'not_used';
+                                                        return (
+                                                            <div key={r.id} className={`p-3 rounded-xl border ${badge[1]}`}>
+                                                                <div className="flex flex-wrap items-center gap-2">
+                                                                    <span className="font-black text-white flex-1">{r.vocabulary}</span>
+                                                                    <span className="text-[10px] font-black uppercase">{badge[0]}</span>
+                                                                </div>
+                                                                {r.quote && <div className="text-xs italic text-slate-300 mt-1">🎤 “{r.quote}”</div>}
+                                                                {r.note && <div className="text-xs text-slate-400 mt-1">{r.note}</div>}
+                                                                {changeable && (
+                                                                    <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
+                                                                        <span className="text-slate-500">{r.current || '—'} →</span>
+                                                                        <select
+                                                                            value={r.proposed || ''}
+                                                                            disabled={liveEval.saving || liveEval.saved !== undefined}
+                                                                            onChange={e => {
+                                                                                const v = e.target.value || null;
+                                                                                setLiveEval(prev => ({ ...prev, rows: prev.rows.map((x, i) => i === idx ? { ...x, proposed: v, apply: !!v && v !== x.current } : x) }));
+                                                                            }}
+                                                                            className="p-1 rounded-lg text-xs font-bold bg-slate-800"
+                                                                        >
+                                                                            <option value="">—</option>
+                                                                            {DIFFICULTIES.map(d => <option key={d} value={d}>{d}</option>)}
+                                                                        </select>
+                                                                        <label className="flex items-center gap-1 text-slate-400 ml-auto">
+                                                                            <input
+                                                                                type="checkbox"
+                                                                                checked={r.apply}
+                                                                                disabled={liveEval.saving || liveEval.saved !== undefined || !r.proposed || r.proposed === r.current}
+                                                                                onChange={e => setLiveEval(prev => ({ ...prev, rows: prev.rows.map((x, i) => i === idx ? { ...x, apply: e.target.checked } : x) }))}
+                                                                            />
+                                                                            Apply
+                                                                        </label>
+                                                                    </div>
+                                                                )}
+                                                            </div>
+                                                        );
+                                                    })}
+                                                </div>
+                                                {liveEval.saved !== undefined ? (
+                                                    <div className="flex flex-col gap-3">
+                                                        <div className="p-3 rounded-xl text-sm bg-green-900/30 border border-green-500/40 text-green-300 text-center">
+                                                            ✓ {liveEval.saved} level{liveEval.saved === 1 ? '' : 's'} updated{liveEval.failed ? ` · ${liveEval.failed} failed (see console)` : ''}
+                                                        </div>
+                                                        <button onClick={closeLiveModal} className="w-full py-3 bg-indigo-600 text-white font-black rounded-2xl uppercase">Close</button>
+                                                    </div>
+                                                ) : (
+                                                    <div className="grid grid-cols-2 gap-3">
+                                                        <button onClick={closeLiveModal} className="py-3 bg-slate-700 text-white font-black rounded-2xl uppercase">Discard</button>
+                                                        <button
+                                                            onClick={applyLiveEvaluation}
+                                                            disabled={liveEval.saving}
+                                                            className="py-3 bg-teal-600 hover:bg-teal-500 text-white font-black rounded-2xl uppercase disabled:opacity-50"
+                                                        >
+                                                            {liveEval.saving ? 'Saving...' : `Apply ${liveEval.rows.filter(r => r.apply).length} change${liveEval.rows.filter(r => r.apply).length === 1 ? '' : 's'}`}
+                                                        </button>
+                                                    </div>
+                                                )}
+                                            </>
+                                        )}
+                                    </div>
+                                ) : liveStatus === 'idle' ? (
+                                    /* ---------- word selection ---------- */
+                                    <div className="flex flex-col gap-3">
+                                        <p className="text-slate-400 text-sm mb-1">Choose which words to practise, then start. Headphones help: they stop the tutor hearing itself.</p>
+                                        {[
+                                            { key: 'top_favourites', label: '⭐⭐ Top Favourites', desc: 'Level-2 favourites' },
+                                            { key: 'favourites',     label: '⭐ All Favourites',  desc: 'Level 1 and 2' },
+                                            { key: 'passive',        label: '🌱 Passive',          desc: 'Words you recognise' },
+                                            { key: 'emerging',       label: '📈 Emerging',         desc: "Words you're activating" },
+                                            { key: 'all',            label: '📚 All Words',        desc: 'Random selection' },
+                                        ].map(opt => (
+                                            <button
+                                                key={opt.key}
+                                                onClick={() => setLiveFilter(opt.key)}
+                                                className={`p-3 rounded-xl text-left transition-all border flex items-center gap-3 ${liveFilter === opt.key ? 'bg-teal-600/30 border-teal-500 text-teal-300' : 'border-slate-700 text-slate-300 hover:border-slate-500'}`}
+                                            >
+                                                <span className="font-bold text-sm flex-1">{opt.label}</span>
+                                                <span className="text-xs text-slate-500">{opt.desc}</span>
+                                            </button>
+                                        ))}
+                                        <button
+                                            onClick={() => startLiveSession(liveFilter)}
+                                            className="mt-2 w-full py-4 bg-teal-600 hover:bg-teal-500 text-white font-black rounded-2xl text-lg uppercase tracking-wide transition-all hover:scale-[1.02]"
+                                        >
+                                            🎙️ Start Conversation
+                                        </button>
+                                    </div>
+                                ) : (
+                                    /* ---------- live conversation ---------- */
+                                    <div className="flex flex-col gap-4" style={{minHeight: 0}}>
+                                        <div className={`text-center py-2 rounded-xl font-bold text-sm ${
+                                            liveStatus === 'listening' ? 'bg-red-500/20 text-red-400' :
+                                            liveStatus === 'speaking'  ? 'bg-blue-500/20 text-blue-400' :
+                                            'bg-slate-800 text-slate-400 animate-pulse'
+                                        }`}>
+                                            {liveStatus === 'listening'    ? '🔴 Listening — just talk' :
+                                             liveStatus === 'speaking'     ? '🔊 Speaking — you can interrupt' :
+                                             liveStatus === 'reconnecting' ? '🔄 Reconnecting...' :
+                                             liveStatus === 'loading'      ? '⏳ Loading words...' :
+                                             '⏳ Connecting to Gemini...'}
+                                        </div>
+                                        <div ref={liveScrollRef} className="overflow-y-auto flex flex-col gap-2 custom-scroll" style={{maxHeight: '48vh'}}>
+                                            {liveTranscript.map((msg, i) => (
+                                                <div key={i} className={`p-3 rounded-xl text-sm ${msg.role === 'assistant' ? 'bg-teal-900/30 border border-teal-700/30 text-teal-200' : 'bg-slate-800 border border-slate-700 text-slate-200 ml-6'}`}>
+                                                    <span className="text-xs font-black uppercase text-slate-500 block mb-1">{msg.role === 'assistant' ? '🤖 Tutor' : '🎤 You'}</span>
+                                                    {msg.text}
+                                                </div>
+                                            ))}
+                                        </div>
+                                        <button
+                                            onClick={() => stopLiveSession()}
+                                            className="w-full py-3 bg-red-600 hover:bg-red-500 text-white font-black rounded-2xl uppercase tracking-wide transition-all"
+                                        >
+                                            ⏹ Stop & see summary
+                                        </button>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    )}
                     {showTalkToMeModal && (
                         <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-4 backdrop-blur-md">
                             <div className="glass-card p-10 rounded-[2.5rem] w-full max-w-lg">
