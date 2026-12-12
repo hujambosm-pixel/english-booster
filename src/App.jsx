@@ -113,6 +113,9 @@ import { findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty } fro
             const [liveError, setLiveError] = useState('');
             const [liveEval, setLiveEval] = useState(null); // null | { loading, error, rows: [...] }
             const liveSessionRef = useRef(null);
+            const [liveMode, setLiveMode] = useState(localStorage.getItem('live_mode') || 'voice'); // 🆕 V15.06: voice | text
+            const [liveInput, setLiveInput] = useState('');
+            const liveTextPromptRef = useRef('');
             const liveWordsRef = useRef([]);
             const liveScrollRef = useRef(null);
             const [showDictionaryModal, setShowDictionaryModal] = useState(false); // 🆕 V11.55: Dictionary modal
@@ -390,6 +393,14 @@ ${wordList}
 
 IMPORTANT: Never give a final evaluation, score or list of which words I used correctly or incorrectly. The app produces that summary from the transcript when I press Stop. If I ask how I did, say the summary will appear when I stop the session. Start the conversation yourself.`;
 
+                // 🆕 V15.06: writing chat — same prompt, words and evaluation, but text turns
+                if (liveMode === 'text') {
+                    liveTextPromptRef.current = systemPrompt;
+                    setLiveStatus('text');
+                    sendLiveText(null, []);
+                    return;
+                }
+
                 const session = new GeminiLiveSession({
                     apiKey: geminiApiKey.trim(),
                     systemPrompt,
@@ -400,6 +411,22 @@ IMPORTANT: Never give a final evaluation, score or list of which words I used co
                 });
                 liveSessionRef.current = session;
                 await session.start();
+            }
+
+            async function sendLiveText(userText, history) {
+                const turns = userText ? [...history, { role: 'user', text: userText }] : history;
+                setLiveTranscript(turns);
+                setLiveInput('');
+                setLiveStatus('text_busy');
+                const convo = turns.map(t => `${t.role === 'user' ? 'Learner' : 'Tutor'}: ${t.text}`).join('\n');
+                const prompt = (convo ? `Conversation so far:\n${convo}\n\n` : '') + 'Write the tutor\'s next message only (no "Tutor:" prefix).';
+                try {
+                    const reply = await callGemini(geminiApiKey.trim(), liveTextPromptRef.current, prompt, 'Text chat', { json: false, maxOutputTokens: 600, temperature: 0.7 });
+                    setLiveTranscript([...turns, { role: 'assistant', text: reply.trim() }]);
+                } catch (e) {
+                    setLiveError('Gemini failed: ' + e.message);
+                }
+                setLiveStatus('text');
             }
 
             function stopLiveSession({ evaluate = true } = {}) {
@@ -6587,7 +6614,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.05</span>
+                                        English Booster <span className="version-text">v15.06</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -11826,7 +11853,13 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                 ) : liveStatus === 'idle' ? (
                                     /* ---------- word selection ---------- */
                                     <div className="flex flex-col gap-3">
-                                        <p className="text-slate-400 text-sm mb-1">Choose which words to practise, then start. Headphones help: they stop the tutor hearing itself.</p>
+                                        <div className="grid grid-cols-2 gap-2">
+                                            {[['voice', '🎙️ Voice chat'], ['text', '⌨️ Writing chat']].map(([k, l]) => (
+                                                <button key={k} onClick={() => { setLiveMode(k); localStorage.setItem('live_mode', k); }}
+                                                    className={`py-2 rounded-xl font-bold text-sm ${liveMode === k ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-400'}`}>{l}</button>
+                                            ))}
+                                        </div>
+                                        <p className="text-slate-400 text-sm mb-1">Choose which words to practise, then start.{liveMode === 'voice' ? ' Headphones help: they stop the tutor hearing itself.' : ''}</p>
                                         {[
                                             { key: 'top_favourites', label: '⭐⭐ Top Favourites', desc: 'Level-2 favourites' },
                                             { key: 'favourites',     label: '⭐ All Favourites',  desc: 'Level 1 and 2' },
@@ -11847,13 +11880,13 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             onClick={() => startLiveSession(liveFilter)}
                                             className="mt-2 w-full py-4 bg-teal-600 hover:bg-teal-500 text-white font-black rounded-2xl text-lg uppercase tracking-wide transition-all hover:scale-[1.02]"
                                         >
-                                            🎙️ Start Conversation
+                                            {liveMode === 'text' ? '⌨️' : '🎙️'} Start Conversation
                                         </button>
                                     </div>
                                 ) : (
                                     /* ---------- live conversation ---------- */
                                     <div className="flex flex-col gap-4" style={{minHeight: 0}}>
-                                        <div className={`text-center py-2 rounded-xl font-bold text-sm ${
+                                        {!liveStatus.startsWith('text') && <div className={`text-center py-2 rounded-xl font-bold text-sm ${
                                             liveStatus === 'listening' ? 'bg-red-500/20 text-red-400' :
                                             liveStatus === 'speaking'  ? 'bg-blue-500/20 text-blue-400' :
                                             'bg-slate-800 text-slate-400 animate-pulse'
@@ -11863,7 +11896,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                              liveStatus === 'reconnecting' ? '🔄 Reconnecting...' :
                                              liveStatus === 'loading'      ? '⏳ Loading words...' :
                                              '⏳ Connecting to Gemini...'}
-                                        </div>
+                                        </div>}
                                         <div ref={liveScrollRef} className="overflow-y-auto flex flex-col gap-2 custom-scroll" style={{maxHeight: '48vh'}}>
                                             {liveTranscript.map((msg, i) => (
                                                 <div key={i} className={`p-3 rounded-xl text-sm ${msg.role === 'assistant' ? 'bg-teal-900/30 border border-teal-700/30 text-teal-200' : 'bg-slate-800 border border-slate-700 text-slate-200 ml-6'}`}>
@@ -11872,6 +11905,14 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 </div>
                                             ))}
                                         </div>
+                                        {liveStatus.startsWith('text') && (
+                                            <form className="flex gap-2" onSubmit={e => { e.preventDefault(); if (liveInput.trim() && liveStatus === 'text') sendLiveText(liveInput.trim(), liveTranscript); }}>
+                                                <input value={liveInput} onChange={e => setLiveInput(e.target.value)} autoFocus
+                                                    placeholder={liveStatus === 'text_busy' ? 'Tutor is writing...' : 'Write your answer...'}
+                                                    className="flex-1 p-3 rounded-xl text-sm" />
+                                                <button type="submit" disabled={liveStatus !== 'text'} className="px-4 bg-teal-600 text-white font-black rounded-xl disabled:opacity-50">Send</button>
+                                            </form>
+                                        )}
                                         <button
                                             onClick={() => stopLiveSession()}
                                             className="w-full py-3 bg-red-600 hover:bg-red-500 text-white font-black rounded-2xl uppercase tracking-wide transition-all"
