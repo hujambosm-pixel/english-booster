@@ -1,0 +1,259 @@
+// V15.05: post-conversation evaluation for Talk to me (Gemini Live).
+//
+// Design rule: the voice model NEVER decides whether a word was used. That decision is made
+// here, in plain code, against the literal transcript of what the user said. A word that does
+// not appear in the user's own turns is "not used" — no AI can override that. Only words that
+// DO appear are sent to a text model for a correctness judgement, and that judgement must quote
+// a sentence that really exists in the transcript, or it is thrown away.
+
+export const DIFFICULTY_ORDER = ['Passive', 'Emerging', 'Active'];
+
+// Placeholder tokens people write inside expressions ("keep sb in check", "get one's head round")
+const PLACEHOLDERS = new Set([
+    'sb', 'sth', 'someone', 'somebody', 'something', "one's", "someone's", "somebody's", 'one', 'oneself'
+]);
+
+// Irregular verb forms most likely to appear in phrasal verbs, idioms and chunks
+const IRREGULAR = {
+    be: ['am', 'is', 'are', 'was', 'were', 'been', 'being'],
+    bear: ['bears', 'bore', 'borne', 'born', 'bearing'],
+    become: ['becomes', 'became', 'becoming'],
+    begin: ['begins', 'began', 'begun', 'beginning'],
+    bite: ['bites', 'bit', 'bitten', 'biting'],
+    blow: ['blows', 'blew', 'blown', 'blowing'],
+    break: ['breaks', 'broke', 'broken', 'breaking'],
+    bring: ['brings', 'brought', 'bringing'],
+    build: ['builds', 'built', 'building'],
+    burn: ['burns', 'burnt', 'burned', 'burning'],
+    buy: ['buys', 'bought', 'buying'],
+    catch: ['catches', 'caught', 'catching'],
+    choose: ['chooses', 'chose', 'chosen', 'choosing'],
+    come: ['comes', 'came', 'coming'],
+    cut: ['cuts', 'cutting'],
+    deal: ['deals', 'dealt', 'dealing'],
+    do: ['does', 'did', 'done', 'doing'],
+    draw: ['draws', 'drew', 'drawn', 'drawing'],
+    drive: ['drives', 'drove', 'driven', 'driving'],
+    eat: ['eats', 'ate', 'eaten', 'eating'],
+    fall: ['falls', 'fell', 'fallen', 'falling'],
+    feel: ['feels', 'felt', 'feeling'],
+    fight: ['fights', 'fought', 'fighting'],
+    find: ['finds', 'found', 'finding'],
+    fly: ['flies', 'flew', 'flown', 'flying'],
+    forget: ['forgets', 'forgot', 'forgotten', 'forgetting'],
+    get: ['gets', 'got', 'gotten', 'getting'],
+    give: ['gives', 'gave', 'given', 'giving'],
+    go: ['goes', 'went', 'gone', 'going'],
+    grow: ['grows', 'grew', 'grown', 'growing'],
+    hang: ['hangs', 'hung', 'hanged', 'hanging'],
+    have: ['has', 'had', 'having'],
+    hear: ['hears', 'heard', 'hearing'],
+    hide: ['hides', 'hid', 'hidden', 'hiding'],
+    hit: ['hits', 'hitting'],
+    hold: ['holds', 'held', 'holding'],
+    keep: ['keeps', 'kept', 'keeping'],
+    know: ['knows', 'knew', 'known', 'knowing'],
+    lay: ['lays', 'laid', 'laying'],
+    lead: ['leads', 'led', 'leading'],
+    leave: ['leaves', 'left', 'leaving'],
+    let: ['lets', 'letting'],
+    lie: ['lies', 'lay', 'lain', 'lying', 'lied'],
+    lose: ['loses', 'lost', 'losing'],
+    make: ['makes', 'made', 'making'],
+    mean: ['means', 'meant', 'meaning'],
+    meet: ['meets', 'met', 'meeting'],
+    pay: ['pays', 'paid', 'paying'],
+    put: ['puts', 'putting'],
+    read: ['reads', 'reading'],
+    ride: ['rides', 'rode', 'ridden', 'riding'],
+    ring: ['rings', 'rang', 'rung', 'ringing'],
+    rise: ['rises', 'rose', 'risen', 'rising'],
+    run: ['runs', 'ran', 'running'],
+    say: ['says', 'said', 'saying'],
+    see: ['sees', 'saw', 'seen', 'seeing'],
+    sell: ['sells', 'sold', 'selling'],
+    send: ['sends', 'sent', 'sending'],
+    set: ['sets', 'setting'],
+    shake: ['shakes', 'shook', 'shaken', 'shaking'],
+    shoot: ['shoots', 'shot', 'shooting'],
+    show: ['shows', 'showed', 'shown', 'showing'],
+    shut: ['shuts', 'shutting'],
+    sink: ['sinks', 'sank', 'sunk', 'sinking'],
+    sit: ['sits', 'sat', 'sitting'],
+    sleep: ['sleeps', 'slept', 'sleeping'],
+    speak: ['speaks', 'spoke', 'spoken', 'speaking'],
+    spend: ['spends', 'spent', 'spending'],
+    spill: ['spills', 'spilt', 'spilled', 'spilling'],
+    split: ['splits', 'splitting'],
+    stand: ['stands', 'stood', 'standing'],
+    stick: ['sticks', 'stuck', 'sticking'],
+    strike: ['strikes', 'struck', 'striking'],
+    swim: ['swims', 'swam', 'swum', 'swimming'],
+    take: ['takes', 'took', 'taken', 'taking'],
+    teach: ['teaches', 'taught', 'teaching'],
+    tear: ['tears', 'tore', 'torn', 'tearing'],
+    tell: ['tells', 'told', 'telling'],
+    think: ['thinks', 'thought', 'thinking'],
+    throw: ['throws', 'threw', 'thrown', 'throwing'],
+    turn: ['turns', 'turned', 'turning'],
+    understand: ['understands', 'understood', 'understanding'],
+    wake: ['wakes', 'woke', 'woken', 'waking'],
+    wear: ['wears', 'wore', 'worn', 'wearing'],
+    win: ['wins', 'won', 'winning'],
+    write: ['writes', 'wrote', 'written', 'writing']
+};
+
+const VOWELS = 'aeiou';
+
+/** Normalise text for matching: lowercase, straight apostrophes, letters/digits/apostrophes only. */
+export function normaliseText(text) {
+    return (text || '')
+        .toLowerCase()
+        .replace(/[‘’ʼ`]/g, "'")
+        .replace(/[^a-z0-9'\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+/** Every plausible inflected form of one token (verb, noun or adjective forms). */
+export function tokenForms(token) {
+    const t = token.toLowerCase();
+    const forms = new Set([t]);
+    if (IRREGULAR[t]) IRREGULAR[t].forEach(f => forms.add(f));
+    if (t.length <= 2 || t.includes("'")) return [...forms];
+
+    const last = t[t.length - 1];
+    const prev = t[t.length - 2];
+    // -s / -es
+    if (/(s|x|z|ch|sh|o)$/.test(t)) forms.add(t + 'es');
+    else if (last === 'y' && !VOWELS.includes(prev)) forms.add(t.slice(0, -1) + 'ies');
+    else forms.add(t + 's');
+    // -ed / -ing
+    if (last === 'e') {
+        forms.add(t + 'd');
+        forms.add(t.slice(0, -1) + 'ing');
+    } else if (last === 'y' && !VOWELS.includes(prev)) {
+        forms.add(t.slice(0, -1) + 'ied');
+        forms.add(t + 'ing');
+    } else {
+        forms.add(t + 'ed');
+        forms.add(t + 'ing');
+        // consonant doubling for short CVC words (stop -> stopped, plan -> planning)
+        if (t.length <= 4 && !VOWELS.includes(last) && VOWELS.includes(prev) && !'wxy'.includes(last)) {
+            forms.add(t + last + 'ed');
+            forms.add(t + last + 'ing');
+        }
+    }
+    // adverb (-ly) for adjectives
+    if (last === 'y' && !VOWELS.includes(prev)) forms.add(t.slice(0, -1) + 'ily');
+    else if (t.endsWith('le')) forms.add(t.slice(0, -1) + 'y');
+    else forms.add(t + 'ly');
+    return [...forms];
+}
+
+function escapeRegex(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Build a regex that finds a vocabulary item in normalised text, allowing inflection of every
+ * token and up to 3 words in between tokens (separable phrasal verbs: "put it off",
+ * "keep his temper in check"). Returns null for items that cannot be matched reliably.
+ */
+export function buildMatcher(vocabulary) {
+    const raw = (vocabulary || '').trim();
+    if (!raw || /[/()]/.test(raw)) return null; // malformed notation, see "Malformed vocabulary" filter
+    const tokens = normaliseText(raw).split(' ').filter(tok => tok && !PLACEHOLDERS.has(tok));
+    if (tokens.length === 0) return null;
+    const parts = tokens.map(tok => `(?:${tokenForms(tok).map(escapeRegex).join('|')})`);
+    const gap = "(?:\\s+[a-z0-9']+){0,3}?\\s+";
+    return new RegExp(`(?:^|\\s)${parts.join(gap)}(?=\\s|$)`);
+}
+
+/** Split a user turn into sentences, so each match comes with a readable quote. */
+export function splitSentences(text) {
+    return (text || '')
+        .split(/(?<=[.!?])\s+|\n+/)
+        .map(s => s.trim())
+        .filter(Boolean);
+}
+
+/**
+ * For each word, find the user's own sentences that contain it.
+ * @param {Array<{role:string,text:string}>} transcript
+ * @param {Array<{vocabulary:string}>} words
+ * @returns {Map<string, string[]>} vocabulary -> sentences (empty array = not used)
+ */
+export function findUsages(transcript, words) {
+    const userSentences = transcript
+        .filter(t => t.role === 'user')
+        .flatMap(t => splitSentences(t.text));
+    const result = new Map();
+    for (const w of words) {
+        const matcher = buildMatcher(w.vocabulary);
+        const hits = matcher
+            ? userSentences.filter(s => matcher.test(normaliseText(s)))
+            : [];
+        result.set(w.vocabulary, [...new Set(hits)]);
+    }
+    return result;
+}
+
+/** Prompt for the text model that judges ONLY the words code has already found. */
+export function buildJudgePrompt(foundWords) {
+    const items = foundWords.map((w, i) => {
+        const meaning = [w.family && `(${w.family})`, w.synonyms && `synonyms: ${w.synonyms}`, w.context && `example: "${w.context}"`]
+            .filter(Boolean).join(' | ');
+        const sentences = w.sentences.map(s => `    - "${s}"`).join('\n');
+        return `${i + 1}. "${w.vocabulary}" ${meaning}\n  The learner said:\n${sentences}`;
+    }).join('\n\n');
+
+    return `You are a strict Cambridge C1 examiner. A Spanish-speaking learner had a spoken conversation with a tutor. Below are vocabulary items that the learner DID say, with the exact sentences from a speech-to-text transcript (it may contain small recognition errors and no punctuation).
+
+For EACH item decide:
+- "correct": the learner used it themselves in their own sentence, with the right meaning and acceptable grammar.
+- "guessed": the learner only said the word or expression as an answer (e.g. naming it after the tutor defined it), without using it in a sentence of their own.
+- "incorrect": wrong meaning, wrong form, or clearly wrong grammar around the item.
+- "not_used": the words appear only by coincidence and the learner was not actually using this item (e.g. "put the phone down off the table" is not "put off").
+
+Rules:
+- Judge ONLY the sentences given. Never assume anything the learner did not say.
+- "quote" MUST be copied word for word from one of that item's sentences.
+- Be strict: if the meaning is wrong, it is "incorrect" even if the grammar is fine.
+- Ignore obvious speech-recognition slips that are not about the item.
+- "note": one short sentence in English explaining the verdict (for "incorrect", give the correct way).
+
+ITEMS:
+${items}
+
+Return ONLY a JSON array, one object per item, in the same order:
+[{"vocabulary": "...", "verdict": "correct|guessed|incorrect|not_used", "quote": "...", "note": "..."}]`;
+}
+
+/**
+ * Keep a judgement only if its quote really exists among the sentences code found for that word.
+ * Anything that cannot be verified becomes "unverified" and proposes no change.
+ */
+export function verifyJudgements(foundWords, judgements) {
+    const list = Array.isArray(judgements) ? judgements : [];
+    return foundWords.map(w => {
+        const j = list.find(x => normaliseText(x?.vocabulary) === normaliseText(w.vocabulary));
+        const verdict = j && ['correct', 'guessed', 'incorrect', 'not_used'].includes(j.verdict) ? j.verdict : null;
+        const quote = normaliseText(j?.quote);
+        const quoteIsReal = !!quote && w.sentences.some(s => normaliseText(s).includes(quote) || quote.includes(normaliseText(s)));
+        if (!verdict || !quoteIsReal) {
+            return { ...w, verdict: 'unverified', quote: w.sentences[0], note: 'The AI judgement could not be checked against what you said, so no change is proposed.' };
+        }
+        return { ...w, verdict, quote: j.quote, note: j.note || '' };
+    });
+}
+
+/** Proposed difficulty after a session. Never moves more than one level. */
+export function proposeDifficulty(current, verdict) {
+    const idx = DIFFICULTY_ORDER.indexOf(current);
+    const base = idx === -1 ? 0 : idx; // empty difficulty counts as Passive
+    if (verdict === 'correct') return DIFFICULTY_ORDER[Math.min(base + 1, 2)];
+    if (verdict === 'guessed') return base === 0 ? 'Emerging' : DIFFICULTY_ORDER[base];
+    if (verdict === 'incorrect') return DIFFICULTY_ORDER[Math.max(base - 1, 0)];
+    return current || null; // not_used / unverified: unchanged
+}
