@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V15.05
-import { findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty } from './vocabEvaluation.js' // 🆕 V15.05
+import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty } from './vocabEvaluation.js' // 🆕 V15.05
 
         const FAMILIES = ["Noun", "Adjective", "Adverb", "Verb", "Phrasal Verb", "Preposition", "Idiom", "Chunk"];
         const DIFFICULTIES = ["Passive", "Emerging", "Active"];
@@ -116,6 +116,7 @@ import { findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty } fro
             const [liveMode, setLiveMode] = useState(localStorage.getItem('live_mode') || 'voice'); // 🆕 V15.06: voice | text
             const [liveInput, setLiveInput] = useState('');
             const liveTextPromptRef = useRef('');
+            const [liveEngine, setLiveEngine] = useState(''); // 🆕 V15.10
             const liveTextTokenRef = useRef(0); // 🆕 V15.08: invalidates replies from a cancelled chat
             const [liveCounts, setLiveCounts] = useState({}); // 🆕 V15.08: words available per filter
             const [liveMuted, setLiveMuted] = useState(localStorage.getItem('live_muted') === '1'); // 🆕 V15.07
@@ -400,7 +401,12 @@ IMPORTANT: Never give a final evaluation, score or list of which words I used co
 
                 // 🆕 V15.06: writing chat — same prompt, words and evaluation, but text turns
                 if (liveMode === 'text') {
-                    liveTextPromptRef.current = systemPrompt;
+                    liveTextPromptRef.current = systemPrompt + `
+
+WRITTEN CHAT RULES:
+- NEVER write any of the target words or expressions yourself until I have used it first. Make me produce it: ask questions, describe situations, or give its meaning so I have to find the word.
+- Plain text only: no markdown, no asterisks, no bold.
+- One question at a time.`;
                     setLiveStatus('text');
                     sendLiveText(null, []);
                     return;
@@ -468,7 +474,7 @@ IMPORTANT: Never give a final evaluation, score or list of which words I used co
                 setLiveInput('');
                 setLiveStatus('text_busy');
                 const convo = turns.map(t => `${t.role === 'user' ? 'Learner' : 'Tutor'}: ${t.text}`).join('\n');
-                const prompt = (convo ? `Conversation so far:\n${convo}\n\n` : '') + 'Write the tutor\'s next message only (no "Tutor:" prefix).';
+                let prompt = (convo ? `Conversation so far:\n${convo}\n\n` : '') + 'Write the tutor\'s next message only (no "Tutor:" prefix).';
                 setLiveError('');
                 // 🆕 V15.09: Groq first (no practical daily cap), Gemini as fallback (free tier = 20 requests/day)
                 const engines = [];
@@ -486,10 +492,22 @@ IMPORTANT: Never give a final evaluation, score or list of which words I used co
                     return text;
                 });
                 if (geminiApiKey.trim()) engines.push(() => callGemini(geminiApiKey.trim(), liveTextPromptRef.current, prompt, 'Text chat', { json: false, maxOutputTokens: 600, temperature: 0.7, timeoutMs: 20000 }));
+                const engineNames = [groqApiKey.trim() && 'Groq', geminiApiKey.trim() && 'Gemini'].filter(Boolean);
+                // words the learner has NOT used yet must not appear in the tutor's reply
+                const learnerText = turns.filter(t => t.role === "user").map(t => t.text).join(" ");
+                const unused = (liveWordsRef.current || []).filter(w => { const m = buildMatcher(w.vocabulary); return m && !m.test(normaliseText(learnerText)); });
+                const leaked = text => unused.filter(w => buildMatcher(w.vocabulary).test(normaliseText(text))).map(w => w.vocabulary);
+                const basePrompt = prompt;
                 const errors = [];
-                for (const engine of engines) {
+                for (const [ei, engine] of engines.entries()) {
                     try {
-                        const reply = await engine();
+                        let reply = await engine();
+                        for (let fix = 0; fix < 2 && leaked(reply).length; fix++) {
+                            prompt = basePrompt + `\n\nYour draft reply was:\n"${reply}"\nIt reveals these target words, which the learner must produce themselves: ${leaked(reply).join(', ')}. Rewrite it WITHOUT them (describe the meaning or ask a question instead).`;
+                            reply = await engine();
+                        }
+                        reply = reply.replace(/\*\*?|__/g, '');
+                        setLiveEngine(engineNames[ei]);
                         if (myToken !== liveTextTokenRef.current) return; // chat was cancelled meanwhile
                         setLiveTranscript([...turns, { role: 'assistant', text: reply.trim() }]);
                         speakLiveReply(reply.trim());
@@ -6718,7 +6736,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.09</span>
+                                        English Booster <span className="version-text">v15.10</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -11863,7 +11881,10 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                         <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-4 backdrop-blur-md">
                             <div className="glass-card p-8 rounded-[2.5rem] w-full max-w-2xl flex flex-col gap-5" style={{maxHeight: '92vh'}}>
                                 <div className="flex justify-between items-center">
-                                    <h2 className="text-2xl font-black main-gradient uppercase italic">✨ Gemini Live</h2>
+                                    <div>
+                                        <h2 className="text-2xl font-black main-gradient uppercase italic">✨ Talk to me</h2>
+                                        <div className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{liveMode === 'text' ? `Writing chat${liveEngine ? ' · ' + liveEngine : ''}` : 'Voice chat · Gemini Live'}</div>
+                                    </div>
                                     <button onClick={closeLiveModal} className="text-slate-400 hover:text-white text-3xl">&times;</button>
                                 </div>
 
