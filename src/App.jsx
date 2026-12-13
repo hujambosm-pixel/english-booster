@@ -114,6 +114,7 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             const [liveError, setLiveError] = useState('');
             const [liveEval, setLiveEval] = useState(null); // null | { loading, error, rows: [...] }
             const liveSessionRef = useRef(null);
+            const [voiceTestBusy, setVoiceTestBusy] = useState(false); // 🆕 V15.13
             const [liveMode, setLiveMode] = useState(localStorage.getItem('live_mode') || 'voice'); // 🆕 V15.06: voice | text
             const [liveInput, setLiveInput] = useState('');
             const liveTextPromptRef = useRef('');
@@ -346,6 +347,23 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
                 window.speechSynthesis.cancel();
                 setVoiceStatus('idle');
                 setShowVoiceModal(false);
+            }
+
+            // 🆕 V15.13: play a short sample of the selected Gemini Live voice
+            async function testGeminiVoice() {
+                if (!geminiApiKey.trim()) { alert('Add your Gemini API key first.'); return; }
+                setVoiceTestBusy(true);
+                const session = new GeminiLiveSession({
+                    apiKey: geminiApiKey.trim(),
+                    voiceName: geminiLiveVoice,
+                    micEnabled: false,
+                    systemPrompt: 'You are a voice test. Say exactly the sentence you are given, warmly and naturally, nothing else.',
+                    openingText: "Say exactly: Hello! This is how I sound. Let's practise some English together.",
+                    onTurnComplete: left => setTimeout(() => { session.stop(); setVoiceTestBusy(false); }, left + 300),
+                    onError: msg => { alert('❌ ' + msg); setVoiceTestBusy(false); }
+                });
+                await session.start();
+                setTimeout(() => { if (!session.stopped) { session.stop(); setVoiceTestBusy(false); } }, 20000);
             }
 
             // 🆕 V15.05: ---------- Talk to me with Gemini Live ----------
@@ -6848,7 +6866,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.12</span>
+                                        English Booster <span className="version-text">v15.13</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -7493,18 +7511,23 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 </div>
                                                 <div>
                                                     <label className="text-[10px] uppercase font-black text-slate-500 mb-2 block tracking-widest">Gemini voice</label>
-                                                    <input
-                                                        type="text"
-                                                        list="gemini-voice-options"
-                                                        value={geminiLiveVoice}
-                                                        onChange={e => { const v = e.target.value.trim(); setGeminiLiveVoice(v); localStorage.setItem('gemini_live_voice', v); }}
-                                                        placeholder="Leave empty for the default voice"
-                                                        className="w-full p-4 rounded-xl text-sm font-mono"
-                                                    />
-                                                    <datalist id="gemini-voice-options">
-                                                        {['Bodi', 'Puck', 'Kore', 'Charon', 'Aoede', 'Zephyr', 'Fenrir', 'Leda', 'Orus'].map(v => <option key={v} value={v} />)}
-                                                    </datalist>
-                                                    <p className="text-xs text-slate-500 mt-2">Type the name of a voice you liked in Google AI Studio (e.g. Bodi). Model: {GEMINI_LIVE_MODEL}.</p>
+                                                    <div className="flex gap-2">
+                                                        <select
+                                                            value={geminiLiveVoice}
+                                                            onChange={e => { setGeminiLiveVoice(e.target.value); localStorage.setItem('gemini_live_voice', e.target.value); }}
+                                                            className="flex-1 p-4 rounded-xl text-sm font-bold"
+                                                        >
+                                                            <option value="">🤖 Default voice</option>
+                                                            {['Bodi', 'Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Aoede', 'Callirrhoe', 'Autonoe', 'Enceladus', 'Iapetus', 'Umbriel', 'Algieba', 'Despina', 'Erinome', 'Algenib', 'Rasalgethi', 'Laomedeia', 'Achernar', 'Alnilam', 'Schedar', 'Gacrux', 'Pulcherrima', 'Achird', 'Zubenelgenubi', 'Vindemiatrix', 'Sadachbia', 'Sadaltager', 'Sulafat'].map(v => <option key={v} value={v}>🎙️ {v}</option>)}
+                                                        </select>
+                                                        <button
+                                                            type="button"
+                                                            disabled={voiceTestBusy}
+                                                            onClick={testGeminiVoice}
+                                                            className="px-4 rounded-xl text-sm font-bold bg-slate-800 border border-white/10 text-teal-300 hover:text-white disabled:opacity-50 whitespace-nowrap"
+                                                        >{voiceTestBusy ? '⏳' : '▶ Test'}</button>
+                                                    </div>
+                                                    <p className="text-xs text-slate-500 mt-2">Voices of the Gemini Live API (uses your Gemini key). Model: {GEMINI_LIVE_MODEL}.</p>
                                                 </div>
                                             </div>
                                         )}

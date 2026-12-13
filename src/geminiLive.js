@@ -74,7 +74,7 @@ function pcm16Base64ToFloat(b64) {
  *   s.stop();          // returns the final transcript [{role:'user'|'assistant', text}]
  */
 export class GeminiLiveSession {
-    constructor({ apiKey, systemPrompt, voiceName = '', model = GEMINI_LIVE_MODEL, openingText = 'Start the session now.', onStatus, onTranscript, onError }) {
+    constructor({ apiKey, systemPrompt, voiceName = '', model = GEMINI_LIVE_MODEL, openingText = 'Start the session now.', micEnabled = true, onTurnComplete, onStatus, onTranscript, onError }) {
         this.apiKey = apiKey;
         this.systemPrompt = systemPrompt;
         this.voiceName = voiceName.trim();
@@ -83,6 +83,8 @@ export class GeminiLiveSession {
         this.onStatus = onStatus || (() => {});
         this.onTranscript = onTranscript || (() => {});
         this.onError = onError || (() => {});
+        this.micEnabled = micEnabled; // V15.13: false = playback only (voice test)
+        this.onTurnComplete = onTurnComplete || (() => {});
 
         this.ws = null;
         this.ready = false;
@@ -112,6 +114,7 @@ export class GeminiLiveSession {
         this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         if (this.audioCtx.state === 'suspended') await this.audioCtx.resume();
 
+        if (!this.micEnabled) { this._connect(); this.statusTimer = setInterval(() => this._refreshStatus(), 250); return; }
         try {
             this.micStream = await navigator.mediaDevices.getUserMedia({
                 audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
@@ -264,7 +267,12 @@ export class GeminiLiveSession {
             }
         }
 
-        if (sc.turnComplete) this._closeTurn();
+        if (sc.turnComplete) {
+            this._closeTurn();
+            // ms of audio still queued, so a caller can stop after playback ends
+            const left = this.audioCtx ? Math.max(0, (this.nextPlayTime - this.audioCtx.currentTime) * 1000) : 0;
+            this.onTurnComplete(left);
+        }
     }
 
     _send(obj) {
