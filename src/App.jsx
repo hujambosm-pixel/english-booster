@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V15.05
+import { GIVE_UP_RE, makeHint, questionPrompt, judgePrompt } from './textTutor.js' // 🆕 V15.12
 import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty } from './vocabEvaluation.js' // 🆕 V15.05
 
         const FAMILIES = ["Noun", "Adjective", "Adverb", "Verb", "Phrasal Verb", "Preposition", "Idiom", "Chunk"];
@@ -117,6 +118,8 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             const [liveInput, setLiveInput] = useState('');
             const liveTextPromptRef = useRef('');
             const [liveEngine, setLiveEngine] = useState(''); // 🆕 V15.10
+            const [liveCards, setLiveCards] = useState([]); // 🆕 V15.12: one card per word in the writing chat
+            const liveCardsRef = useRef([]);
             const liveTextTokenRef = useRef(0); // 🆕 V15.08: invalidates replies from a cancelled chat
             const [liveCounts, setLiveCounts] = useState({}); // 🆕 V15.08: words available per filter
             const [liveMuted, setLiveMuted] = useState(localStorage.getItem('live_muted') === '1'); // 🆕 V15.07
@@ -409,8 +412,9 @@ WRITTEN CHAT RULES:
 - One question at a time.
 - After each of my attempts, ALWAYS tell me clearly first whether I found the right word or expression and whether I used it correctly (and the correct version if not). Only then move on to the next word.
 - If I give up, reveal the exact word or expression you were looking for, give one short example sentence, and then move on to the next word.`;
-                    setLiveStatus('text');
-                    sendLiveText(null, []);
+                    liveCardsRef.current = [];
+                    setLiveCards([]);
+                    startTextWord(0);
                     return;
                 }
 
@@ -467,6 +471,107 @@ WRITTEN CHAT RULES:
                         return;
                     }
                 }
+            }
+
+            // 🆕 V15.12: ---------- guided writing chat ----------
+            async function callTutorLLM(prompt, json = false) {
+                const system = 'You are a friendly, concise British English tutor helping a Spanish speaker prepare for Cambridge C1.';
+                const errors = [];
+                if (groqApiKey.trim()) {
+                    try {
+                        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${groqApiKey.trim()}` },
+                            body: JSON.stringify({ model: GROQ_MODEL_LARGE, temperature: json ? 0 : 0.7, max_tokens: 1500, reasoning_effort: GROQ_REASONING_EFFORT,
+                                ...(json ? { response_format: { type: 'json_object' } } : {}),
+                                messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] })
+                        });
+                        if (!res.ok) throw new Error('Groq ' + res.status);
+                        const text = stripReasoningBlocks((await res.json()).choices?.[0]?.message?.content || '').trim();
+                        if (!text) throw new Error('Groq empty reply');
+                        setLiveEngine('Groq');
+                        return json ? parseLooseJson(text) : text.replace(/\*\*?|__/g, '');
+                    } catch (e) { errors.push(e.message); }
+                }
+                if (geminiApiKey.trim()) {
+                    try {
+                        const text = await callGemini(geminiApiKey.trim(), system, prompt, 'Text chat', { json, maxOutputTokens: 600, temperature: json ? 0 : 0.7, timeoutMs: 20000 });
+                        setLiveEngine('Gemini');
+                        return json ? parseLooseJson(text) : text.replace(/\*\*?|__/g, '');
+                    } catch (e) { errors.push(e.message); }
+                }
+                throw new Error(errors.join(' | ') || 'No Groq or Gemini key');
+            }
+
+            function commitCards(cards) {
+                liveCardsRef.current = cards;
+                setLiveCards(cards);
+                setLiveTranscript(cards.flatMap(c => c.messages));
+            }
+
+            async function startTextWord(index) {
+                const myToken = liveTextTokenRef.current;
+                const w = (liveWordsRef.current || [])[index];
+                if (!w) { setLiveStatus('text_done'); return; }
+                setLiveStatus('text_busy');
+                setLiveError('');
+                const matcher = buildMatcher(w.vocabulary);
+                try {
+                    let q = await callTutorLLM(questionPrompt(w));
+                    for (let fix = 0; fix < 2 && matcher && matcher.test(normaliseText(q)); fix++) {
+                        q = await callTutorLLM(questionPrompt(w) + `\n\nYour draft was: "${q}". It contains the target. Rewrite it without the target.`);
+                    }
+                    if (myToken !== liveTextTokenRef.current) return;
+                    commitCards([...liveCardsRef.current, { word: w, attempts: 0, result: null, messages: [{ role: 'assistant', text: q }] }]);
+                    speakLiveReply(q);
+                } catch (e) {
+                    if (myToken !== liveTextTokenRef.current) return;
+                    setLiveError('The tutor could not write the question: ' + e.message.slice(0, 200));
+                }
+                setLiveStatus('text');
+            }
+
+            async function submitTextAnswer(answer) {
+                const myToken = liveTextTokenRef.current;
+                const cards = [...liveCardsRef.current];
+                const card = { ...cards[cards.length - 1] };
+                if (!card.word || card.result) return;
+                const w = card.word;
+                card.messages = [...card.messages, { role: 'user', text: answer }];
+                cards[cards.length - 1] = card;
+                commitCards(cards);
+                setLiveInput('');
+
+                const matcher = buildMatcher(w.vocabulary);
+                const found = matcher ? matcher.test(normaliseText(answer)) : normaliseText(answer).includes(normaliseText(w.vocabulary));
+                const gaveUp = !found && GIVE_UP_RE.test(answer);
+
+                if (!found) {
+                    card.attempts += 1;
+                    if (gaveUp || card.attempts >= 3) {
+                        card.result = { type: 'revealed', note: w.context ? `e.g. "${w.context}"` : '' };
+                    } else {
+                        const msg = `Not quite — that isn't the word I'm looking for. ${makeHint(w.vocabulary, w.family, card.attempts)}`;
+                        card.messages = [...card.messages, { role: 'assistant', text: msg }];
+                        speakLiveReply(msg);
+                    }
+                    commitCards(cards);
+                    return;
+                }
+
+                setLiveStatus('text_busy');
+                try {
+                    const verdict = await callTutorLLM(judgePrompt(w, answer), true);
+                    if (myToken !== liveTextTokenRef.current) return;
+                    card.result = { type: verdict && verdict.correct === false ? 'incorrect' : 'correct', note: (verdict && verdict.feedback) || '' };
+                    commitCards(cards);
+                    speakLiveReply(card.result.note);
+                } catch (e) {
+                    if (myToken !== liveTextTokenRef.current) return;
+                    card.result = { type: 'correct', note: 'You found the right word (the AI check failed, so the sentence was not reviewed).' };
+                    commitCards(cards);
+                }
+                setLiveStatus('text');
             }
 
             async function sendLiveText(userText, history) {
@@ -542,6 +647,8 @@ WRITTEN CHAT RULES:
             function closeLiveModal() {
                 stopLiveSpeech();
                 liveTextTokenRef.current++; // 🆕 V15.08: the ✕ cancels the exercise
+                liveCardsRef.current = [];
+                setLiveCards([]);
                 setLiveStatus('idle');
                 setLiveInput('');
                 liveWordsRef.current = [];
@@ -6741,7 +6848,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.11</span>
+                                        English Booster <span className="version-text">v15.12</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -12034,15 +12141,46 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                              '⏳ Connecting to Gemini...'}
                                         </div>}
                                         <div ref={liveScrollRef} className="overflow-y-auto flex flex-col gap-2 custom-scroll" style={{maxHeight: '48vh'}}>
-                                            {liveTranscript.map((msg, i) => (
+                                            {liveMode === 'text' ? (() => {
+                                                const current = liveCards[liveCards.length - 1];
+                                                const icon = r => r.type === 'correct' ? '✅' : r.type === 'incorrect' ? '❌' : '🏳️';
+                                                return (
+                                                    <>
+                                                        {liveCards.length > 1 && (
+                                                            <div className="flex flex-wrap gap-1">
+                                                                {liveCards.slice(0, -1).map((c, i) => (
+                                                                    <span key={i} className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-400">{c.result ? icon(c.result) : '•'} {c.word.vocabulary}</span>
+                                                                ))}
+                                                            </div>
+                                                        )}
+                                                        {current && (
+                                                            <div className="text-xs font-black uppercase tracking-widest text-slate-500">Word {liveCards.length} / {liveWordsRef.current.length}</div>
+                                                        )}
+                                                        {current && current.messages.map((msg, i) => (
+                                                            <div key={i} className={`p-3 rounded-xl text-sm ${msg.role === 'assistant' ? 'bg-teal-900/30 border border-teal-700/30 text-teal-200' : 'bg-slate-800 border border-slate-700 text-slate-200 ml-6'}`}>{msg.text}</div>
+                                                        ))}
+                                                        {current && current.result && (
+                                                            <div className={`p-4 rounded-xl border text-sm ${current.result.type === 'correct' ? 'bg-green-900/30 border-green-500/50 text-green-200' : current.result.type === 'incorrect' ? 'bg-red-900/30 border-red-500/50 text-red-200' : 'bg-yellow-900/20 border-yellow-500/40 text-yellow-100'}`}>
+                                                                <div className="font-black text-base mb-1">
+                                                                    {icon(current.result)} {current.result.type === 'correct' ? 'Correct' : current.result.type === 'incorrect' ? 'Expected word found, but used incorrectly' : 'Solution'}: <span className="underline">{current.word.vocabulary}</span>
+                                                                </div>
+                                                                {current.result.note && <div>{current.result.note}</div>}
+                                                            </div>
+                                                        )}
+                                                        {liveStatus === 'text_done' && <div className="p-4 rounded-xl bg-slate-800 text-center text-sm font-bold text-teal-300">🎉 All words done — press Stop to see the summary.</div>}
+                                                    </>
+                                                );
+                                            })() : liveTranscript.map((msg, i) => (
                                                 <div key={i} className={`p-3 rounded-xl text-sm ${msg.role === 'assistant' ? 'bg-teal-900/30 border border-teal-700/30 text-teal-200' : 'bg-slate-800 border border-slate-700 text-slate-200 ml-6'}`}>
                                                     <span className="text-xs font-black uppercase text-slate-500 block mb-1">{msg.role === 'assistant' ? '🤖 Tutor' : '🎤 You'}</span>
                                                     {msg.text}
                                                 </div>
                                             ))}
                                         </div>
-                                        {liveStatus.startsWith('text') && (
-                                            <form className="flex gap-2" onSubmit={e => { e.preventDefault(); if (liveInput.trim() && liveStatus === 'text') sendLiveText(liveInput.trim(), liveTranscript); }}>
+                                        {liveMode === 'text' && liveCards.length > 0 && liveCards[liveCards.length - 1].result && liveStatus === 'text' ? (
+                                            <button onClick={() => startTextWord(liveCards.length)} autoFocus className="w-full py-3 bg-teal-600 hover:bg-teal-500 text-white font-black rounded-2xl uppercase">Next word ▶</button>
+                                        ) : liveStatus.startsWith('text') && liveStatus !== 'text_done' && (
+                                            <form className="flex gap-2" onSubmit={e => { e.preventDefault(); if (liveInput.trim() && liveStatus === 'text') submitTextAnswer(liveInput.trim()); }}>
                                                 <input value={liveInput} onChange={e => setLiveInput(e.target.value)} autoFocus
                                                     placeholder={liveStatus === 'text_busy' ? 'Tutor is writing...' : 'Write your answer...'}
                                                     className="flex-1 p-3 rounded-xl text-sm" />
