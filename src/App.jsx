@@ -470,19 +470,37 @@ IMPORTANT: Never give a final evaluation, score or list of which words I used co
                 const convo = turns.map(t => `${t.role === 'user' ? 'Learner' : 'Tutor'}: ${t.text}`).join('\n');
                 const prompt = (convo ? `Conversation so far:\n${convo}\n\n` : '') + 'Write the tutor\'s next message only (no "Tutor:" prefix).';
                 setLiveError('');
-                for (let attempt = 1; attempt <= 2; attempt++) {
+                // 🆕 V15.09: Groq first (no practical daily cap), Gemini as fallback (free tier = 20 requests/day)
+                const engines = [];
+                if (groqApiKey.trim()) engines.push(async () => {
+                    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${groqApiKey.trim()}` },
+                        body: JSON.stringify({ model: GROQ_MODEL_LARGE, temperature: 0.7, max_tokens: 1500, reasoning_effort: GROQ_REASONING_EFFORT,
+                            messages: [{ role: 'system', content: liveTextPromptRef.current }, { role: 'user', content: prompt }] })
+                    });
+                    if (!res.ok) throw new Error('Groq ' + res.status + ': ' + ((await res.json().catch(() => ({})))?.error?.message || ''));
+                    const data = await res.json();
+                    const text = stripReasoningBlocks(data.choices?.[0]?.message?.content || '').trim();
+                    if (!text) throw new Error('Groq returned an empty reply');
+                    return text;
+                });
+                if (geminiApiKey.trim()) engines.push(() => callGemini(geminiApiKey.trim(), liveTextPromptRef.current, prompt, 'Text chat', { json: false, maxOutputTokens: 600, temperature: 0.7, timeoutMs: 20000 }));
+                const errors = [];
+                for (const engine of engines) {
                     try {
-                        // 🆕 V15.07: shorter timeout + one automatic retry (a first call can hang)
-                        const reply = await callGemini(geminiApiKey.trim(), liveTextPromptRef.current, prompt, 'Text chat', { json: false, maxOutputTokens: 600, temperature: 0.7, timeoutMs: 20000 });
+                        const reply = await engine();
                         if (myToken !== liveTextTokenRef.current) return; // chat was cancelled meanwhile
                         setLiveTranscript([...turns, { role: 'assistant', text: reply.trim() }]);
                         speakLiveReply(reply.trim());
+                        errors.length = 0;
                         break;
                     } catch (e) {
                         if (myToken !== liveTextTokenRef.current) return;
-                        if (attempt === 2) setLiveError('Gemini failed: ' + e.message + ' — send your message again.');
+                        errors.push(e.message);
                     }
                 }
+                if (errors.length) setLiveError('The tutor could not reply: ' + errors.join(' | ').slice(0, 300) + ' — send your message again.');
                 if (myToken === liveTextTokenRef.current) setLiveStatus('text');
             }
 
@@ -6700,7 +6718,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.08</span>
+                                        English Booster <span className="version-text">v15.09</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
