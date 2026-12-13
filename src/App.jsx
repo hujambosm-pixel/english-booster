@@ -406,7 +406,9 @@ IMPORTANT: Never give a final evaluation, score or list of which words I used co
 WRITTEN CHAT RULES:
 - NEVER write any of the target words or expressions yourself until I have used it first. Make me produce it: ask questions, describe situations, or give its meaning so I have to find the word.
 - Plain text only: no markdown, no asterisks, no bold.
-- One question at a time.`;
+- One question at a time.
+- After each of my attempts, ALWAYS tell me clearly first whether I found the right word or expression and whether I used it correctly (and the correct version if not). Only then move on to the next word.
+- If I give up, reveal the exact word or expression you were looking for, give one short example sentence, and then move on to the next word.`;
                     setLiveStatus('text');
                     sendLiveText(null, []);
                     return;
@@ -497,12 +499,15 @@ WRITTEN CHAT RULES:
                 const learnerText = turns.filter(t => t.role === "user").map(t => t.text).join(" ");
                 const unused = (liveWordsRef.current || []).filter(w => { const m = buildMatcher(w.vocabulary); return m && !m.test(normaliseText(learnerText)); });
                 const leaked = text => unused.filter(w => buildMatcher(w.vocabulary).test(normaliseText(text))).map(w => w.vocabulary);
+                // 🆕 V15.11: "I give up / skip / next..." lets the tutor reveal the answer
+                const gaveUp = !!userText && /\b(i give up|give up|i surrender|surrender|skip|pass|next( word| one)?|i don'?t know|no idea|tell me)\b/i.test(userText);
+                if (gaveUp) prompt += '\n\nThe learner has just given up on the current word. Tell them the exact word or expression you were looking for, with one short example sentence, then move on to the next word.';
                 const basePrompt = prompt;
                 const errors = [];
                 for (const [ei, engine] of engines.entries()) {
                     try {
                         let reply = await engine();
-                        for (let fix = 0; fix < 2 && leaked(reply).length; fix++) {
+                        for (let fix = 0; fix < 2 && !gaveUp && leaked(reply).length; fix++) {
                             prompt = basePrompt + `\n\nYour draft reply was:\n"${reply}"\nIt reveals these target words, which the learner must produce themselves: ${leaked(reply).join(', ')}. Rewrite it WITHOUT them (describe the meaning or ask a question instead).`;
                             reply = await engine();
                         }
@@ -6736,7 +6741,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.10</span>
+                                        English Booster <span className="version-text">v15.11</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
