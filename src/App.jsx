@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V15.05
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
-import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty } from './vocabEvaluation.js' // 🆕 V15.05
+import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty, findUnderstandingPairs, buildUnderstoodPrompt, verifyUnderstood, highlightSegments } from './vocabEvaluation.js' // 🆕 V15.05
 
         const FAMILIES = ["Noun", "Adjective", "Adverb", "Verb", "Phrasal Verb", "Preposition", "Idiom", "Chunk"];
         const DIFFICULTIES = ["Passive", "Emerging", "Active"];
@@ -56,6 +56,27 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
         // 🆕 V15.16: factory prompts (restored by "↺ Original")
         const DEFAULT_AI_SEARCH_PROMPT = 'For the English word/expression "{word}", provide:\n· Meaning.\n· Family: provide if the "{word}" is a noun, adjective, phrasal verb, idiom, etc.\n· Synonyms: some exact British English synonyms.\n· Context: Some natural sentences using this "{word}" in a sentence in British English.\n· Level: give the related level according to the Cambridge school.\n· Usage frequency: Based on corpus frequency (BNC/COCA), classify "{word}" as: very common (top 3000) / common (top 10000) / uncommon / rare. Frequency only, not register. If there is a more commonly used EXACT synonym (truly interchangeable, same meaning), indicate it. Do NOT suggest near-synonyms.';
         const DEFAULT_MAGIC_FILL_PROMPT = 'For the English word/expression "{word}", provide:\n\n1. SYNONYMS: ONLY a comma-separated list of 2-4 British English synonyms — terms only, no explanation or commentary\n   - IMPORTANT: Synonyms MUST match the same grammatical FAMILY as "{word}"\n   - Example: If "{word}" is a phrasal verb, give phrasal verb synonyms\n   - Example: If "{word}" is an idiom, give idiomatic expression synonyms\n\n2. CONTEXT: A natural sentence (12-15 words) using EXACTLY "{word}" in British English\n   ⛔ CRITICAL: You MUST use the EXACT word/phrase "{word}" in your sentence\n   ⛔ DO NOT use synonyms - use "{word}" EXACTLY as written\n   ⛔ DO NOT substitute with similar words\n   ✅ EXAMPLE: If word is "suck at", sentence MUST contain "suck at" or "sucked at"\n   ✅ EXAMPLE: If word is "keep in check", sentence MUST contain "keep in check"\n   - The sentence should demonstrate correct grammatical function\n   - Make it sound natural and conversational\n\n3. FAMILY: Choose ONE that matches the PRIMARY grammatical function:\n   - Noun: Names a thing/person/concept\n   - Adjective: Describes a noun\n   - Adverb: Modifies verb/adjective (often ends in -ly)\n   - Verb: Action or state word\n   - Phrasal Verb: Verb + preposition (give up, look after)\n   - Idiom: Fixed expression with non-literal meaning (piece of cake, break the ice)\n   - Preposition: Word showing relationship (in, on, at, by, with, about)\n   - Chunk: Multi-word expression or collocation\n\nREMINDER: The context sentence MUST include "{word}" exactly - no synonyms!\n\nRespond ONLY in this exact JSON format (no markdown, no backticks):\n{\n  "synonyms": "synonym1, synonym2, synonym3",\n  "context": "Example sentence with {word} here.",\n  "family": "Noun",\n  "usage": "very common|common|uncommon|rare",\n  "alternative": "more commonly used word/phrase, or empty string if already very common"\n}';
+
+        // 🆕 V15.18: celebration burst (no library). 'small' = understood/found, 'big' = used correctly
+        function celebrate(kind = 'small') {
+            if (typeof document === 'undefined' || !document.body.animate) return;
+            const big = kind === 'big';
+            const emojis = big ? ['🎉', '🌟', '✨', '💥', '⭐', '🎊'] : ['✨', '⭐', '💫'];
+            const n = big ? 40 : 18;
+            for (let i = 0; i < n; i++) {
+                const el = document.createElement('span');
+                el.textContent = emojis[i % emojis.length];
+                Object.assign(el.style, { position: 'fixed', left: '50%', top: '42%', zIndex: 9999, pointerEvents: 'none', fontSize: `${(big ? 18 : 14) + Math.random() * (big ? 22 : 12)}px` });
+                document.body.appendChild(el);
+                const angle = Math.random() * Math.PI * 2;
+                const dist = (big ? 160 : 90) + Math.random() * (big ? 260 : 120);
+                const anim = el.animate([
+                    { transform: 'translate(-50%, -50%) scale(0.3) rotate(0deg)', opacity: 1 },
+                    { transform: `translate(calc(-50% + ${Math.cos(angle) * dist}px), calc(-50% + ${Math.sin(angle) * dist + (big ? 80 : 40)}px)) scale(1) rotate(${Math.random() * 360 - 180}deg)`, opacity: 0 }
+                ], { duration: 900 + Math.random() * 700, easing: 'cubic-bezier(.15,.7,.3,1)' });
+                anim.onfinish = () => el.remove();
+            }
+        }
 
         // 🆕 V15.16: ↺ Default / 💾 Save as Default / ↺ Original for every editable prompt.
         // "Default" = your saved default if you have one, otherwise the original prompt.
@@ -159,6 +180,8 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             const liveSessionRef = useRef(null);
             const [voiceTestBusy, setVoiceTestBusy] = useState(false); // 🆕 V15.13
             const [livePaused, setLivePaused] = useState(false); // 🆕 V15.16
+            const [liveToast, setLiveToast] = useState(''); // 🆕 V15.18
+            const liveSeenRef = useRef(new Set());
             const [liveMode, setLiveMode] = useState(localStorage.getItem('live_mode') || 'voice'); // 🆕 V15.06: voice | text
             const [liveInput, setLiveInput] = useState('');
             const liveTextPromptRef = useRef('');
@@ -438,6 +461,7 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
                 setLiveTranscript([]);
                 setLiveEval(null);
                 setLivePaused(false);
+                liveSeenRef.current = new Set();
                 setLiveStatus('loading');
 
                 const words = await loadPracticeWords(filter);
@@ -486,7 +510,19 @@ WRITTEN CHAT RULES:
                     systemPrompt,
                     voiceName: geminiLiveVoice,
                     onStatus: st => setLiveStatus(st),
-                    onTranscript: t => setLiveTranscript(t),
+                    onTranscript: t => {
+                        setLiveTranscript(t);
+                        // 🆕 V15.18: instant celebration the first time the learner says a target word
+                        const usages = findUsages(t, liveWordsRef.current);
+                        for (const [vocab, hits] of usages) {
+                            if (hits.length && !liveSeenRef.current.has(vocab)) {
+                                liveSeenRef.current.add(vocab);
+                                celebrate('small');
+                                setLiveToast(`🎯 ${vocab}`);
+                                setTimeout(() => setLiveToast(''), 2500);
+                            }
+                        }
+                    },
                     onError: msg => {
                         setLiveError(msg);
                         // 🆕 V15.17: if the connection drops, keep what was said and go to the summary
@@ -617,6 +653,7 @@ WRITTEN CHAT RULES:
                 const to = writingLevel(from, type, card.hints.length);
                 card.result = { type, note, from, to };
                 commitCards(cards);
+                if (type === 'correct') celebrate(card.hints.length === 0 ? 'big' : 'small'); // 🆕 V15.18
             }
 
             async function submitTextAnswer(answer) {
@@ -835,6 +872,27 @@ WRITTEN CHAT RULES:
                     judged = verifyJudgements(found, list);
                 }
 
+                // Step 4 (V15.18) — words the learner didn't say: did their reply show they understood the tutor's use?
+                const usedVocab = new Set(found.map(w => w.vocabulary));
+                const pairItems = findUnderstandingPairs(transcript, words, usedVocab);
+                if (pairItems.length) {
+                    const prompt = buildUnderstoodPrompt(pairItems);
+                    let parsed = null;
+                    try {
+                        if (geminiApiKey.trim()) parsed = parseLooseJson(await callGemini(geminiApiKey.trim(), null, prompt, 'Talk understood', { maxOutputTokens: 2000, temperature: 0, json: true }));
+                    } catch (e) { console.warn('[Talk understood] Gemini failed, trying Groq', e); }
+                    if (!parsed && groqApiKey.trim()) {
+                        try {
+                            parsed = await callGroqWithFallback(groqApiKey.trim(), [
+                                { role: 'system', content: 'You are a strict examiner. Reply ONLY with valid JSON.' },
+                                { role: 'user', content: prompt }
+                            ], 2000);
+                        } catch (e) { console.warn('[Talk understood] Groq failed', e); }
+                    }
+                    const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.items) ? parsed.items : []);
+                    judged = [...judged, ...verifyUnderstood(pairItems, list)];
+                }
+
                 const judgedById = new Map(judged.map(j => [j.id, j]));
                 const rows = words.map(w => {
                     const j = judgedById.get(w.id);
@@ -852,9 +910,11 @@ WRITTEN CHAT RULES:
                         apply: !!proposed && proposed !== (w.difficulty || null)
                     };
                 });
-                const order = { correct: 0, incorrect: 1, guessed: 2, unverified: 3, not_used: 4 };
+                const order = { correct: 0, understood: 1, guessed: 2, incorrect: 3, unverified: 4, not_used: 5 };
                 rows.sort((a, b) => order[a.verdict] - order[b.verdict]);
                 setLiveEval({ loading: false, rows, error: judgeError, transcript });
+                if (rows.some(r => r.verdict === 'correct')) celebrate('big');
+                else if (rows.some(r => ['understood', 'guessed'].includes(r.verdict))) celebrate('small');
             }
 
             async function applyLiveEvaluation() {
@@ -6985,7 +7045,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.17</span>
+                                        English Booster <span className="version-text">v15.18</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -12185,6 +12245,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             correct:    ['✅ Used correctly', 'text-green-300 border-green-500/40 bg-green-900/20'],
                                                             incorrect:  ['❌ Used incorrectly', 'text-red-300 border-red-500/40 bg-red-900/20'],
                                                             guessed:    ['💡 Recognised (no sentence)', 'text-yellow-300 border-yellow-500/40 bg-yellow-900/20'],
+                                                            understood: ['💡 Understood', 'text-sky-300 border-sky-500/40 bg-sky-900/20'],
                                                             revealed:   ['❌ Failed (solution shown)', 'text-red-300 border-red-500/40 bg-red-900/20'],
                                                             unverified: ['❔ Unverified', 'text-orange-300 border-orange-500/40 bg-orange-900/20'],
                                                             not_used:   ['Not used', 'text-slate-500 border-slate-700 bg-slate-800/40']
@@ -12304,6 +12365,9 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 </div>
                                             );
                                         })()}
+                                        {liveToast && (
+                                            <div className="text-center text-lg font-black text-green-300 animate-bounce">{liveToast}</div>
+                                        )}
                                         {liveMode !== 'text' && liveWordsRef.current.length > 0 && (
                                             <div className="text-center text-xs font-bold text-slate-400">
                                                 🎯 {livePracticed} / {liveWordsRef.current.length} words used · <span className="text-teal-300">{liveWordsRef.current.length - livePracticed} left</span>
@@ -12362,7 +12426,9 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     title={msg.role === 'assistant' && msg.hasAudio ? 'Click to listen again' : undefined}
                                                     className={`p-3 rounded-xl text-sm ${msg.role === 'assistant' ? 'bg-teal-900/30 border border-teal-700/30 text-teal-200' : 'bg-slate-800 border border-slate-700 text-slate-200 ml-6'} ${msg.role === 'assistant' && msg.hasAudio ? 'cursor-pointer hover:brightness-125' : ''}`}>
                                                     <span className="text-xs font-black uppercase text-slate-500 block mb-1">{msg.role === 'assistant' ? <>🤖 Tutor{msg.hasAudio ? ' · 🔁' : ''}</> : '🎤 You'}</span>
-                                                    {msg.text}
+                                                    {highlightSegments(msg.text, liveWordsRef.current).map((seg, k) => seg.hit
+                                                        ? <mark key={k} className={`rounded px-1 font-black ${msg.role === 'assistant' ? 'bg-yellow-400/25 text-yellow-200' : 'bg-green-400/30 text-green-200'}`}>{seg.text}</mark>
+                                                        : <span key={k}>{seg.text}</span>)}
                                                 </div>
                                             ))}
                                         </div>

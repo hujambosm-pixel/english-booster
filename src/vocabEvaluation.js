@@ -255,5 +255,91 @@ export function proposeDifficulty(current, verdict) {
     if (verdict === 'correct') return DIFFICULTY_ORDER[Math.min(base + 1, 2)];
     if (verdict === 'guessed') return base === 0 ? 'Emerging' : DIFFICULTY_ORDER[base];
     if (verdict === 'incorrect') return DIFFICULTY_ORDER[Math.max(base - 1, 0)];
+    if (verdict === 'understood') return base === 0 ? 'Emerging' : DIFFICULTY_ORDER[base]; // V15.18: never jumps to Active
     return current || null; // not_used / unverified: unchanged
+}
+
+// ---------------------------------------------------------------------------
+// V15.18: "Understood" — the tutor used the word and the learner's reply shows they understood it.
+
+/** For words the learner did NOT say: tutor turns containing the word + the learner's next reply. */
+export function findUnderstandingPairs(transcript, words, usedVocab) {
+    const out = [];
+    for (const w of words) {
+        if (usedVocab.has(w.vocabulary)) continue;
+        const matcher = buildMatcher(w.vocabulary);
+        if (!matcher) continue;
+        const pairs = [];
+        for (let i = 0; i < transcript.length - 1; i++) {
+            const t = transcript[i];
+            if (t.role !== 'assistant' || !matcher.test(normaliseText(t.text))) continue;
+            const reply = transcript.slice(i + 1).find(x => x.role === 'user');
+            if (reply) pairs.push({ tutor: t.text, reply: reply.text });
+        }
+        if (pairs.length) out.push({ ...w, pairs: pairs.slice(0, 3) });
+    }
+    return out;
+}
+
+export function buildUnderstoodPrompt(items) {
+    const list = items.map((w, i) => {
+        const pairs = w.pairs.map(p => `    Tutor: "${p.tutor}"\n    Learner replied: "${p.reply}"`).join('\n');
+        return `${i + 1}. "${w.vocabulary}"${w.synonyms ? ` (meaning: ${w.synonyms})` : ''}\n${pairs}`;
+    }).join('\n\n');
+    return `You are a strict Cambridge C1 examiner. In a spoken conversation, the TUTOR used each item below and the learner replied (speech-to-text, may contain small errors).
+
+For EACH item decide whether the learner's reply clearly shows they UNDERSTOOD the meaning of the item:
+- "understood": the reply only makes sense if they understood it (e.g. they answer the point, paraphrase it, or agree/disagree meaningfully).
+- "not_shown": a generic reply ("yes", "ok", "I see") or one that ignores or misreads the item.
+Be strict: when in doubt, "not_shown". "quote" MUST be copied word for word from the learner's reply.
+
+ITEMS:
+${list}
+
+Return ONLY a JSON array, one object per item, in the same order:
+[{"vocabulary": "...", "verdict": "understood|not_shown", "quote": "...", "note": "one short sentence"}]`;
+}
+
+export function verifyUnderstood(items, judgements) {
+    const list = Array.isArray(judgements) ? judgements : [];
+    return items.map(w => {
+        const j = list.find(x => normaliseText(x?.vocabulary) === normaliseText(w.vocabulary));
+        const quote = normaliseText(j?.quote);
+        const real = !!quote && w.pairs.some(p => normaliseText(p.reply).includes(quote) || quote.includes(normaliseText(p.reply)));
+        if (j && j.verdict === 'understood' && real) return { ...w, verdict: 'understood', quote: j.quote, note: j.note || '' };
+        return null;
+    }).filter(Boolean);
+}
+
+/**
+ * Split raw text into segments, marking every target word/expression (any inflection),
+ * for highlighting in the transcript. Returns [{ text, hit }].
+ */
+export function highlightSegments(text, words) {
+    const raw = text || '';
+    const ranges = [];
+    for (const w of words || []) {
+        const tokens = normaliseText(w.vocabulary).split(' ').filter(Boolean);
+        if (!tokens.length || /[/()]/.test(w.vocabulary)) continue;
+        const parts = tokens.map(tok => `(?:${tokenForms(tok).map(f => f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/'/g, "['’]")).join('|')})`);
+        const re = new RegExp(`\\b${parts.join("(?:[\\s,'’-]+[A-Za-z'’]+){0,3}?[\\s,'’-]+")}\\b`, 'gi');
+        let m;
+        while ((m = re.exec(raw)) !== null) { ranges.push([m.index, m.index + m[0].length]); if (m[0].length === 0) re.lastIndex++; }
+    }
+    if (!ranges.length) return [{ text: raw, hit: false }];
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const r of ranges) {
+        const last = merged[merged.length - 1];
+        if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]); else merged.push([...r]);
+    }
+    const out = [];
+    let pos = 0;
+    for (const [a, b] of merged) {
+        if (a > pos) out.push({ text: raw.slice(pos, a), hit: false });
+        out.push({ text: raw.slice(a, b), hit: true });
+        pos = b;
+    }
+    if (pos < raw.length) out.push({ text: raw.slice(pos), hit: false });
+    return out;
 }
