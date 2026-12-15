@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V15.05
-import { GIVE_UP_RE, makeHint, questionPrompt, judgePrompt } from './textTutor.js' // 🆕 V15.12
+import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
 import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty } from './vocabEvaluation.js' // 🆕 V15.05
 
         const FAMILIES = ["Noun", "Adjective", "Adverb", "Verb", "Phrasal Verb", "Preposition", "Idiom", "Chunk"];
@@ -98,14 +98,32 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             const [voiceHistory, setVoiceHistory] = useState([]);
             const [voiceLiveTranscript, setVoiceLiveTranscript] = useState('');
             // 🆕 V15.05: Gemini Live conversation + post-session evaluation
-            const DEFAULT_TUTOR_PROMPT = `You are a friendly British English tutor helping a Spanish speaker prepare for the Cambridge C1 Advanced exam. Have a natural spoken conversation with me, but lead it so that I have to use the words and expressions listed below myself.
+            // 🆕 V15.14: the C1 level sets how strict the tutor is; it is never mentioned in the conversation
+            const DEFAULT_TUTOR_PROMPT = `You are a friendly British English tutor. Have a natural spoken conversation with me, but lead it so that I have to use the words and expressions listed below myself.
 
+- Judge my English with the strictness of a Cambridge C1 examiner, but never mention the exam, my level or that I am preparing for anything.
 - Mainly ask me direct questions that invite me to use a specific word.
 - Sometimes give me the meaning or a definition (without saying the word) so I can work out which word or expression you are looking for.
 - When I use a word wrongly, or make a clear grammar mistake, correct me briefly and naturally, then carry on.
 - Keep your turns short and conversational. Let me do most of the talking.
 - Work through the words gradually and do not repeat the same one too often.`;
+            const DEFAULT_WRITING_PROMPT = `You are a friendly, concise British English tutor running a written vocabulary exercise.
+
+- Judge my English with the strictness of a Cambridge C1 examiner, but never mention the exam, my level or that I am preparing for anything.
+- Write natural, varied British English. Avoid stock phrases and repeating yourself.
+- Your clues must make me think and work the word out myself: everyday situations, example sentences with a gap, nuances of meaning, typical collocations.
+- Be warm but honest: if my sentence is wrong, say so clearly and give the corrected version.
+- Plain text only: no markdown, no asterisks, no emojis.`;
+            const OLD_DEFAULT_TUTOR_PROMPTS = [`You are a friendly British English tutor helping a Spanish speaker prepare for the Cambridge C1 Advanced exam. Have a natural spoken conversation with me, but lead it so that I have to use the words and expressions listed below myself.
+
+- Mainly ask me direct questions that invite me to use a specific word.
+- Sometimes give me the meaning or a definition (without saying the word) so I can work out which word or expression you are looking for.
+- When I use a word wrongly, or make a clear grammar mistake, correct me briefly and naturally, then carry on.
+- Keep your turns short and conversational. Let me do most of the talking.
+- Work through the words gradually and do not repeat the same one too often.`];
+            if (OLD_DEFAULT_TUTOR_PROMPTS.includes(localStorage.getItem('tutor_prompt'))) localStorage.removeItem('tutor_prompt');
             const [tutorPrompt, setTutorPrompt] = useState(localStorage.getItem('tutor_prompt') || DEFAULT_TUTOR_PROMPT);
+            const [writingPrompt, setWritingPrompt] = useState(localStorage.getItem('writing_prompt') || DEFAULT_WRITING_PROMPT); // 🆕 V15.14
             const [geminiLiveVoice, setGeminiLiveVoice] = useState(localStorage.getItem('gemini_live_voice') || '');
             const [showLiveModal, setShowLiveModal] = useState(false);
             const [liveFilter, setLiveFilter] = useState('favourites');
@@ -493,7 +511,7 @@ WRITTEN CHAT RULES:
 
             // 🆕 V15.12: ---------- guided writing chat ----------
             async function callTutorLLM(prompt, json = false) {
-                const system = 'You are a friendly, concise British English tutor helping a Spanish speaker prepare for Cambridge C1.';
+                const system = (writingPrompt || DEFAULT_WRITING_PROMPT).trim();
                 const errors = [];
                 if (groqApiKey.trim()) {
                     try {
@@ -540,13 +558,30 @@ WRITTEN CHAT RULES:
                         q = await callTutorLLM(questionPrompt(w) + `\n\nYour draft was: "${q}". It contains the target. Rewrite it without the target.`);
                     }
                     if (myToken !== liveTextTokenRef.current) return;
-                    commitCards([...liveCardsRef.current, { word: w, attempts: 0, result: null, messages: [{ role: 'assistant', text: q }] }]);
+                    commitCards([...liveCardsRef.current, { word: w, hints: [], guesses: [], result: null, messages: [{ role: 'assistant', text: q }] }]);
                     speakLiveReply(q);
                 } catch (e) {
                     if (myToken !== liveTextTokenRef.current) return;
                     setLiveError('The tutor could not write the question: ' + e.message.slice(0, 200));
                 }
                 setLiveStatus('text');
+            }
+
+            // asks the LLM for text that must not contain the target; rewrites it up to twice if it does
+            async function tutorTextWithoutTarget(w, prompt) {
+                const matcher = buildMatcher(w.vocabulary);
+                let text = await callTutorLLM(prompt);
+                for (let fix = 0; fix < 2 && matcher && matcher.test(normaliseText(text)); fix++) {
+                    text = await callTutorLLM(prompt + `\n\nYour draft was: "${text}". It contains the target. Rewrite it without the target.`);
+                }
+                return text.trim();
+            }
+
+            function finishCard(cards, card, type, note) {
+                const from = card.word.difficulty || null;
+                const to = writingLevel(from, type, card.hints.length);
+                card.result = { type, note, from, to };
+                commitCards(cards);
             }
 
             async function submitTextAnswer(answer) {
@@ -562,33 +597,60 @@ WRITTEN CHAT RULES:
 
                 const matcher = buildMatcher(w.vocabulary);
                 const found = matcher ? matcher.test(normaliseText(answer)) : normaliseText(answer).includes(normaliseText(w.vocabulary));
-                const gaveUp = !found && GIVE_UP_RE.test(answer);
 
-                if (!found) {
-                    card.attempts += 1;
-                    if (gaveUp || card.attempts >= 3) {
-                        card.result = { type: 'revealed', note: w.context ? `e.g. "${w.context}"` : '' };
-                    } else {
-                        const msg = `Not quite — that isn't the word I'm looking for. ${makeHint(w.vocabulary, w.family, card.attempts)}`;
-                        card.messages = [...card.messages, { role: 'assistant', text: msg }];
-                        speakLiveReply(msg);
-                    }
-                    commitCards(cards);
-                    return;
-                }
+                if (!found && GIVE_UP_RE.test(answer)) { revealTextWord(); return; }
 
                 setLiveStatus('text_busy');
                 try {
-                    const verdict = await callTutorLLM(judgePrompt(w, answer), true);
-                    if (myToken !== liveTextTokenRef.current) return;
-                    card.result = { type: verdict && verdict.correct === false ? 'incorrect' : 'correct', note: (verdict && verdict.feedback) || '' };
-                    commitCards(cards);
-                    speakLiveReply(card.result.note);
+                    if (!found) {
+                        card.guesses = [...card.guesses, answer];
+                        const msg = await tutorTextWithoutTarget(w, feedbackPrompt(w, answer));
+                        if (myToken !== liveTextTokenRef.current) return;
+                        card.messages = [...card.messages, { role: 'assistant', text: msg }];
+                        commitCards(cards);
+                        speakLiveReply(msg);
+                    } else {
+                        const verdict = await callTutorLLM(judgePrompt(w, answer), true);
+                        if (myToken !== liveTextTokenRef.current) return;
+                        finishCard(cards, card, verdict && verdict.correct === false ? 'incorrect' : 'correct', (verdict && verdict.feedback) || '');
+                        speakLiveReply(card.result.note);
+                    }
                 } catch (e) {
                     if (myToken !== liveTextTokenRef.current) return;
-                    card.result = { type: 'correct', note: 'You found the right word (the AI check failed, so the sentence was not reviewed).' };
-                    commitCards(cards);
+                    if (found) finishCard(cards, card, 'correct', 'You found the right word (the AI check failed, so the sentence was not reviewed).');
+                    else setLiveError('The tutor could not reply: ' + e.message.slice(0, 200));
                 }
+                setLiveStatus('text');
+            }
+
+            // 🆕 V15.14: 💡 Hint — one more letter per word in the header + a new clue from the tutor
+            async function requestTextHint() {
+                const myToken = liveTextTokenRef.current;
+                const cards = [...liveCardsRef.current];
+                const card = { ...cards[cards.length - 1] };
+                if (!card.word || card.result || card.hints.length >= MAX_HINTS) return;
+                cards[cards.length - 1] = card;
+                setLiveStatus('text_busy');
+                try {
+                    const hint = await tutorTextWithoutTarget(card.word, hintPrompt(card.word, card.hints.length + 1, card.hints, card.guesses));
+                    if (myToken !== liveTextTokenRef.current) return;
+                    card.hints = [...card.hints, hint];
+                    card.messages = [...card.messages, { role: 'assistant', text: hint, hint: card.hints.length }];
+                    commitCards(cards);
+                    speakLiveReply(hint);
+                } catch (e) {
+                    if (myToken !== liveTextTokenRef.current) return;
+                    setLiveError('The tutor could not give a hint: ' + e.message.slice(0, 200));
+                }
+                setLiveStatus('text');
+            }
+
+            function revealTextWord() {
+                const cards = [...liveCardsRef.current];
+                const card = { ...cards[cards.length - 1] };
+                if (!card.word || card.result) return;
+                cards[cards.length - 1] = card;
+                finishCard(cards, card, 'revealed', card.word.context ? `e.g. "${card.word.context}"` : '');
                 setLiveStatus('text');
             }
 
@@ -657,7 +719,9 @@ WRITTEN CHAT RULES:
                 liveSessionRef.current = null;
                 const transcript = session ? session.stop() : liveTranscript;
                 setLiveStatus('idle');
-                if (evaluate && transcript.some(t => t.role === 'user')) {
+                if (evaluate && liveMode === 'text' && liveCardsRef.current.some(c => c.result)) {
+                    buildTextEvaluation(liveCardsRef.current, liveWordsRef.current);
+                } else if (evaluate && transcript.some(t => t.role === 'user')) {
                     runLiveEvaluation(transcript, liveWordsRef.current);
                 }
             }
@@ -675,6 +739,26 @@ WRITTEN CHAT RULES:
                 setLiveEval(null);
                 setLiveError('');
                 setLiveTranscript([]);
+            }
+
+            // 🆕 V15.14: writing chat summary = the result of each word card (no AI re-judging)
+            function buildTextEvaluation(cards, words) {
+                const byId = new Map(cards.filter(c => c.result).map(c => [c.word.id, c]));
+                const rows = words.map(w => {
+                    const c = byId.get(w.id);
+                    if (!c) return { id: w.id, vocabulary: w.vocabulary, current: w.difficulty || null, verdict: 'not_used', quote: '', note: '', proposed: w.difficulty || null, apply: false };
+                    const r = c.result;
+                    const lastUser = [...c.messages].reverse().find(m => m.role === 'user');
+                    return {
+                        id: w.id, vocabulary: w.vocabulary, current: r.from, verdict: r.type,
+                        quote: r.type === 'revealed' ? '' : (lastUser ? lastUser.text : ''),
+                        note: (c.hints.length ? `${c.hints.length} hint${c.hints.length > 1 ? 's' : ''} used. ` : '') + (r.note || ''),
+                        proposed: r.to, apply: !!r.to && r.to !== r.from
+                    };
+                });
+                const order = { correct: 0, incorrect: 1, revealed: 2, not_used: 3 };
+                rows.sort((a, b) => order[a.verdict] - order[b.verdict]);
+                setLiveEval({ loading: false, rows, error: '' });
             }
 
             async function runLiveEvaluation(transcript, words) {
@@ -6866,7 +6950,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.13</span>
+                                        English Booster <span className="version-text">v15.14</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -7493,7 +7577,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         {talkToMeMethod === 'gemini_live' && (
                                             <div className="mt-4 space-y-4">
                                                 <div>
-                                                    <label className="text-[10px] uppercase font-black text-slate-500 mb-2 block tracking-widest">Tutor prompt</label>
+                                                    <label className="text-[10px] uppercase font-black text-slate-500 mb-2 block tracking-widest">Voice tutor prompt</label>
                                                     <textarea
                                                         value={tutorPrompt}
                                                         onChange={e => { setTutorPrompt(e.target.value); localStorage.setItem('tutor_prompt', e.target.value); }}
@@ -7505,6 +7589,23 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         <button
                                                             type="button"
                                                             onClick={() => { setTutorPrompt(DEFAULT_TUTOR_PROMPT); localStorage.removeItem('tutor_prompt'); }}
+                                                            className="px-3 py-1.5 text-xs font-bold rounded-lg bg-slate-800 border border-white/10 text-slate-400 hover:text-white whitespace-nowrap"
+                                                        >↺ Default</button>
+                                                    </div>
+                                                </div>
+                                                <div>
+                                                    <label className="text-[10px] uppercase font-black text-slate-500 mb-2 block tracking-widest">Writing tutor prompt</label>
+                                                    <textarea
+                                                        value={writingPrompt}
+                                                        onChange={e => { setWritingPrompt(e.target.value); localStorage.setItem('writing_prompt', e.target.value); }}
+                                                        rows="7"
+                                                        className="w-full p-4 rounded-xl text-xs font-mono"
+                                                    />
+                                                    <div className="flex items-center gap-2 mt-2">
+                                                        <p className="text-xs text-slate-500 flex-1">Style of the writing chat: questions, hints and corrections. The exercise rules (one word at a time, never revealing the word, hints, levels) are handled by the app.</p>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => { setWritingPrompt(DEFAULT_WRITING_PROMPT); localStorage.removeItem('writing_prompt'); }}
                                                             className="px-3 py-1.5 text-xs font-bold rounded-lg bg-slate-800 border border-white/10 text-slate-400 hover:text-white whitespace-nowrap"
                                                         >↺ Default</button>
                                                     </div>
@@ -12020,7 +12121,14 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         <h2 className="text-2xl font-black main-gradient uppercase italic">✨ Talk to me</h2>
                                         <div className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{liveMode === 'text' ? `Writing chat${liveEngine ? ' · ' + liveEngine : ''}` : 'Voice chat · Gemini Live'}</div>
                                     </div>
-                                    <button onClick={closeLiveModal} className="text-slate-400 hover:text-white text-3xl">&times;</button>
+                                    <div className="flex items-center gap-3">
+                                        {liveMode === 'text' && (
+                                            <button type="button" title={liveMuted ? 'Unmute tutor' : 'Mute tutor'}
+                                                onClick={() => { const m = !liveMuted; setLiveMuted(m); liveMutedRef.current = m; localStorage.setItem('live_muted', m ? '1' : '0'); if (m) stopLiveSpeech(); }}
+                                                className={`w-10 h-10 rounded-xl font-black ${liveMuted ? 'bg-slate-700 text-slate-400' : 'bg-slate-800 text-teal-300'}`}>{liveMuted ? '🔇' : '🔊'}</button>
+                                        )}
+                                        <button onClick={closeLiveModal} className="text-slate-400 hover:text-white text-3xl">&times;</button>
+                                    </div>
                                 </div>
 
                                 {liveError && (
@@ -12046,6 +12154,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             correct:    ['✅ Used correctly', 'text-green-300 border-green-500/40 bg-green-900/20'],
                                                             incorrect:  ['❌ Used incorrectly', 'text-red-300 border-red-500/40 bg-red-900/20'],
                                                             guessed:    ['💡 Recognised (no sentence)', 'text-yellow-300 border-yellow-500/40 bg-yellow-900/20'],
+                                                            revealed:   ['❌ Not found (solution shown)', 'text-red-300 border-red-500/40 bg-red-900/20'],
                                                             unverified: ['❔ Unverified', 'text-orange-300 border-orange-500/40 bg-orange-900/20'],
                                                             not_used:   ['— Not used', 'text-slate-500 border-slate-700 bg-slate-800/40']
                                                         }[r.verdict];
@@ -12147,7 +12256,24 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                 ) : (
                                     /* ---------- live conversation ---------- */
                                     <div className="flex flex-col gap-4" style={{minHeight: 0}}>
-                                        {liveWordsRef.current.length > 0 && (
+                                        {liveMode === 'text' && liveWordsRef.current.length > 0 && (() => {
+                                            const ok = liveCards.filter(c => c.result && c.result.type === 'correct').length;
+                                            const ko = liveCards.filter(c => c.result && c.result.type !== 'correct').length;
+                                            const current = liveCards[liveCards.length - 1];
+                                            return (
+                                                <div className="flex flex-col items-center gap-2">
+                                                    <div className="text-xs font-bold text-slate-400">
+                                                        <span className="text-green-400">✅ {ok}</span> · <span className="text-red-400">❌ {ko}</span> · {liveWordsRef.current.length - ok - ko} left
+                                                    </div>
+                                                    {current && !current.result && current.hints.length > 0 && (
+                                                        <div className="flex flex-wrap justify-center gap-x-6 gap-y-1 font-mono text-xl font-black text-yellow-300 tracking-wider">
+                                                            {maskPattern(current.word.vocabulary, current.hints.length).map((b, i) => <span key={i}>{b}</span>)}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })()}
+                                        {liveMode !== 'text' && liveWordsRef.current.length > 0 && (
                                             <div className="text-center text-xs font-bold text-slate-400">
                                                 🎯 {livePracticed} / {liveWordsRef.current.length} words used · <span className="text-teal-300">{liveWordsRef.current.length - livePracticed} left</span>
                                             </div>
@@ -12166,13 +12292,14 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         <div ref={liveScrollRef} className="overflow-y-auto flex flex-col gap-2 custom-scroll" style={{maxHeight: '48vh'}}>
                                             {liveMode === 'text' ? (() => {
                                                 const current = liveCards[liveCards.length - 1];
-                                                const icon = r => r.type === 'correct' ? '✅' : r.type === 'incorrect' ? '❌' : '🏳️';
+                                                const icon = r => r.type === 'correct' ? '✅' : '❌';
+                                                const levelText = r => r.to && r.to !== r.from ? `${r.from || '—'} → ${r.to} ${levelArrow(r.from, r.to)}` : `${r.from || '—'} =`;
                                                 return (
                                                     <>
                                                         {liveCards.length > 1 && (
                                                             <div className="flex flex-wrap gap-1">
                                                                 {liveCards.slice(0, -1).map((c, i) => (
-                                                                    <span key={i} className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-400">{c.result ? icon(c.result) : '•'} {c.word.vocabulary}</span>
+                                                                    <span key={i} className={`text-[11px] px-2 py-0.5 rounded-full border ${c.result && c.result.type === 'correct' ? 'border-green-500/40 bg-green-900/30 text-green-300' : 'border-red-500/40 bg-red-900/30 text-red-300'}`}>{c.result ? icon(c.result) : '•'} {c.word.vocabulary}{c.result && c.result.to !== c.result.from ? ' ' + levelArrow(c.result.from, c.result.to) : ''}</span>
                                                                 ))}
                                                             </div>
                                                         )}
@@ -12180,14 +12307,17 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             <div className="text-xs font-black uppercase tracking-widest text-slate-500">Word {liveCards.length} / {liveWordsRef.current.length}</div>
                                                         )}
                                                         {current && current.messages.map((msg, i) => (
-                                                            <div key={i} className={`p-3 rounded-xl text-sm ${msg.role === 'assistant' ? 'bg-teal-900/30 border border-teal-700/30 text-teal-200' : 'bg-slate-800 border border-slate-700 text-slate-200 ml-6'}`}>{msg.text}</div>
+                                                            <div key={i} className={`p-3 rounded-xl text-sm ${msg.hint ? 'bg-yellow-900/20 border border-yellow-600/30 text-yellow-100' : msg.role === 'assistant' ? 'bg-teal-900/30 border border-teal-700/30 text-teal-200' : 'bg-slate-800 border border-slate-700 text-slate-200 ml-6'}`}>{msg.hint ? `💡 ${msg.text}` : msg.text}</div>
                                                         ))}
                                                         {current && current.result && (
-                                                            <div className={`p-4 rounded-xl border text-sm ${current.result.type === 'correct' ? 'bg-green-900/30 border-green-500/50 text-green-200' : current.result.type === 'incorrect' ? 'bg-red-900/30 border-red-500/50 text-red-200' : 'bg-yellow-900/20 border-yellow-500/40 text-yellow-100'}`}>
+                                                            <div className={`p-4 rounded-xl border text-sm ${current.result.type === 'correct' ? 'bg-green-900/30 border-green-500/50 text-green-200' : 'bg-red-900/30 border-red-500/50 text-red-200'}`}>
                                                                 <div className="font-black text-base mb-1">
-                                                                    {icon(current.result)} {current.result.type === 'correct' ? 'Correct' : current.result.type === 'incorrect' ? 'Expected word found, but used incorrectly' : 'Solution'}: <span className="underline">{current.word.vocabulary}</span>
+                                                                    {icon(current.result)} {current.result.type === 'correct' ? 'Correct' : current.result.type === 'incorrect' ? 'Right word, used incorrectly' : 'Not found'}: <span className="underline">{current.word.vocabulary}</span>
                                                                 </div>
                                                                 {current.result.note && <div>{current.result.note}</div>}
+                                                                <div className="mt-2 text-xs font-black uppercase tracking-widest">
+                                                                    Level: {levelText(current.result)}{current.hints.length > 0 && current.result.type === 'correct' ? ` (${current.hints.length} hint${current.hints.length > 1 ? 's' : ''} used)` : ''}
+                                                                </div>
                                                             </div>
                                                         )}
                                                         {liveStatus === 'text_done' && <div className="p-4 rounded-xl bg-slate-800 text-center text-sm font-bold text-teal-300">🎉 All words done — press Stop to see the summary.</div>}
@@ -12207,9 +12337,17 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 <input value={liveInput} onChange={e => setLiveInput(e.target.value)} autoFocus
                                                     placeholder={liveStatus === 'text_busy' ? 'Tutor is writing...' : 'Write your answer...'}
                                                     className="flex-1 p-3 rounded-xl text-sm" />
-                                                <button type="button" title={liveMuted ? 'Unmute tutor' : 'Mute tutor'}
-                                                    onClick={() => { const m = !liveMuted; setLiveMuted(m); liveMutedRef.current = m; localStorage.setItem('live_muted', m ? '1' : '0'); if (m) stopLiveSpeech(); }}
-                                                    className={`px-3 rounded-xl font-black ${liveMuted ? 'bg-slate-700 text-slate-400' : 'bg-slate-800 text-teal-300'}`}>{liveMuted ? '🔇' : '🔊'}</button>
+                                                {(() => {
+                                                    const current = liveCards[liveCards.length - 1];
+                                                    const used = current ? current.hints.length : 0;
+                                                    return used < MAX_HINTS ? (
+                                                        <button type="button" disabled={liveStatus !== 'text' || !current} onClick={requestTextHint}
+                                                            className="px-3 rounded-xl font-black text-sm bg-yellow-600/80 hover:bg-yellow-500 text-white disabled:opacity-50 whitespace-nowrap">💡 Hint ({MAX_HINTS - used})</button>
+                                                    ) : (
+                                                        <button type="button" disabled={liveStatus !== 'text'} onClick={revealTextWord}
+                                                            className="px-3 rounded-xl font-black text-sm bg-slate-700 hover:bg-slate-600 text-white disabled:opacity-50 whitespace-nowrap">🏳️ Reveal</button>
+                                                    );
+                                                })()}
                                                 <button type="submit" disabled={liveStatus !== 'text'} className="px-4 bg-teal-600 text-white font-black rounded-xl disabled:opacity-50">Send</button>
                                             </form>
                                         )}
