@@ -159,11 +159,8 @@ export class GeminiLiveSession {
     // V15.16: pause / resume listening (the tutor stops hearing you)
     setPaused(paused) {
         this.paused = paused;
-        if (paused) {
-            this.pending = [];
-            this.pendingLength = 0;
-            this._send({ realtimeInput: { audioStreamEnd: true } });
-        }
+        // While paused we keep streaming SILENCE instead of nothing: the server closes a session
+        // that receives no input for a while ("client inactivity").
     }
 
     // V15.16: typed message instead of speaking
@@ -336,7 +333,9 @@ export class GeminiLiveSession {
     // ---------- microphone ----------
 
     _onMicFrame(frame) {
-        if (!this.ready || this.paused || this.replaying) return;
+        if (!this.ready) return;
+        // paused or replaying: send silence so the tutor hears nothing but the session stays alive
+        if (this.paused || this.replaying) frame = new Float32Array(frame.length);
         this.pending.push(frame);
         this.pendingLength += frame.length;
         const needed = (this.audioCtx.sampleRate * CHUNK_MS) / 1000;
