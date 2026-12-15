@@ -104,6 +104,9 @@ export class GeminiLiveSession {
         this.playing = new Set();
 
         this.transcript = [];      // finished and current turns
+        this.nextId = 1;           // V15.16: stable ids so the UI can replay a turn
+        this.paused = false;       // V15.16: paused = the microphone is not sent
+        this.replaying = 0;        // V15.16: mic is muted while a turn is replayed
         this.statusTimer = null;
     }
 
@@ -153,9 +156,55 @@ export class GeminiLiveSession {
         return this.getTranscript();
     }
 
+    // V15.16: pause / resume listening (the tutor stops hearing you)
+    setPaused(paused) {
+        this.paused = paused;
+        if (paused) {
+            this.pending = [];
+            this.pendingLength = 0;
+            this._send({ realtimeInput: { audioStreamEnd: true } });
+        }
+    }
+
+    // V15.16: typed message instead of speaking
+    sendText(text) {
+        const clean = (text || '').trim();
+        if (!clean || !this.ready) return false;
+        const last = this.transcript[this.transcript.length - 1];
+        if (last) last.closed = true;
+        this.transcript.push({ id: this.nextId++, role: 'user', text: clean, closed: true });
+        this.onTranscript(this.getTranscript());
+        this._send({ realtimeInput: { text: clean } });
+        return true;
+    }
+
+    // V15.16: play a tutor turn again with the same voice
+    replay(id) {
+        const turn = this.transcript.find(t => t.id === id);
+        if (!turn || !turn.audio || !turn.audio.length || !this.audioCtx || this.audioCtx.state === 'closed') return false;
+        this._stopPlayback();
+        let at = this.audioCtx.currentTime + 0.05;
+        for (const samples of turn.audio) {
+            const buffer = this.audioCtx.createBuffer(1, samples.length, OUTPUT_RATE);
+            buffer.copyToChannel(samples, 0);
+            const src = this.audioCtx.createBufferSource();
+            src.buffer = buffer;
+            src.connect(this.audioCtx.destination);
+            src.start(at);
+            at += buffer.duration;
+            this.playing.add(src);
+            src.onended = () => this.playing.delete(src);
+        }
+        this.nextPlayTime = at;
+        // don't let the microphone pick up the replay and interrupt the tutor
+        this.replaying++;
+        setTimeout(() => { this.replaying = Math.max(0, this.replaying - 1); }, (at - this.audioCtx.currentTime) * 1000 + 200);
+        return true;
+    }
+
     getTranscript() {
         return this.transcript
-            .map(t => ({ role: t.role, text: t.text.replace(/\s+/g, ' ').trim() }))
+            .map(t => ({ id: t.id, role: t.role, text: t.text.replace(/\s+/g, ' ').trim(), hasAudio: !!(t.audio && t.audio.length) }))
             .filter(t => t.text);
     }
 
@@ -287,7 +336,7 @@ export class GeminiLiveSession {
     // ---------- microphone ----------
 
     _onMicFrame(frame) {
-        if (!this.ready) return;
+        if (!this.ready || this.paused || this.replaying) return;
         this.pending.push(frame);
         this.pendingLength += frame.length;
         const needed = (this.audioCtx.sampleRate * CHUNK_MS) / 1000;
@@ -308,6 +357,7 @@ export class GeminiLiveSession {
     _enqueueAudio(b64) {
         const samples = pcm16Base64ToFloat(b64);
         if (!samples.length || !this.audioCtx || this.audioCtx.state === 'closed') return;
+        this._assistantTurn().audio.push(samples);
         const buffer = this.audioCtx.createBuffer(1, samples.length, OUTPUT_RATE);
         buffer.copyToChannel(samples, 0);
         const src = this.audioCtx.createBufferSource();
@@ -334,13 +384,23 @@ export class GeminiLiveSession {
 
     // ---------- transcript ----------
 
+    // the open assistant turn (created if audio arrives before its transcription)
+    _assistantTurn() {
+        const last = this.transcript[this.transcript.length - 1];
+        if (last && last.role === 'assistant' && !last.closed) { last.audio = last.audio || []; return last; }
+        if (last) last.closed = true;
+        const turn = { id: this.nextId++, role: 'assistant', text: '', closed: false, audio: [] };
+        this.transcript.push(turn);
+        return turn;
+    }
+
     _appendTranscript(role, text) {
         const last = this.transcript[this.transcript.length - 1];
         if (last && last.role === role && !last.closed) {
             last.text += text;
         } else {
             if (last) last.closed = true;
-            this.transcript.push({ role, text, closed: false });
+            this.transcript.push({ id: this.nextId++, role, text, closed: false, audio: role === 'assistant' ? [] : undefined });
         }
         this.onTranscript(this.getTranscript());
     }

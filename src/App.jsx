@@ -53,6 +53,31 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
         }
 
 
+        // 🆕 V15.16: factory prompts (restored by "↺ Original")
+        const DEFAULT_AI_SEARCH_PROMPT = 'For the English word/expression "{word}", provide:\n· Meaning.\n· Family: provide if the "{word}" is a noun, adjective, phrasal verb, idiom, etc.\n· Synonyms: some exact British English synonyms.\n· Context: Some natural sentences using this "{word}" in a sentence in British English.\n· Level: give the related level according to the Cambridge school.\n· Usage frequency: Based on corpus frequency (BNC/COCA), classify "{word}" as: very common (top 3000) / common (top 10000) / uncommon / rare. Frequency only, not register. If there is a more commonly used EXACT synonym (truly interchangeable, same meaning), indicate it. Do NOT suggest near-synonyms.';
+        const DEFAULT_MAGIC_FILL_PROMPT = 'For the English word/expression "{word}", provide:\n\n1. SYNONYMS: ONLY a comma-separated list of 2-4 British English synonyms — terms only, no explanation or commentary\n   - IMPORTANT: Synonyms MUST match the same grammatical FAMILY as "{word}"\n   - Example: If "{word}" is a phrasal verb, give phrasal verb synonyms\n   - Example: If "{word}" is an idiom, give idiomatic expression synonyms\n\n2. CONTEXT: A natural sentence (12-15 words) using EXACTLY "{word}" in British English\n   ⛔ CRITICAL: You MUST use the EXACT word/phrase "{word}" in your sentence\n   ⛔ DO NOT use synonyms - use "{word}" EXACTLY as written\n   ⛔ DO NOT substitute with similar words\n   ✅ EXAMPLE: If word is "suck at", sentence MUST contain "suck at" or "sucked at"\n   ✅ EXAMPLE: If word is "keep in check", sentence MUST contain "keep in check"\n   - The sentence should demonstrate correct grammatical function\n   - Make it sound natural and conversational\n\n3. FAMILY: Choose ONE that matches the PRIMARY grammatical function:\n   - Noun: Names a thing/person/concept\n   - Adjective: Describes a noun\n   - Adverb: Modifies verb/adjective (often ends in -ly)\n   - Verb: Action or state word\n   - Phrasal Verb: Verb + preposition (give up, look after)\n   - Idiom: Fixed expression with non-literal meaning (piece of cake, break the ice)\n   - Preposition: Word showing relationship (in, on, at, by, with, about)\n   - Chunk: Multi-word expression or collocation\n\nREMINDER: The context sentence MUST include "{word}" exactly - no synonyms!\n\nRespond ONLY in this exact JSON format (no markdown, no backticks):\n{\n  "synonyms": "synonym1, synonym2, synonym3",\n  "context": "Example sentence with {word} here.",\n  "family": "Noun",\n  "usage": "very common|common|uncommon|rare",\n  "alternative": "more commonly used word/phrase, or empty string if already very common"\n}';
+
+        // 🆕 V15.16: ↺ Default / 💾 Save as Default / ↺ Original for every editable prompt.
+        // "Default" = your saved default if you have one, otherwise the original prompt.
+        function PromptActions({ storageKey, factory, value, setValue }) {
+            const userKey = storageKey + '__default';
+            const [hasCustom, setHasCustom] = useState(!!localStorage.getItem(userKey));
+            const [flash, setFlash] = useState('');
+            const notify = msg => { setFlash(msg); setTimeout(() => setFlash(''), 2000); };
+            const apply = text => { setValue(text); localStorage.setItem(storageKey, text); };
+            const btn = 'px-3 py-1.5 text-xs font-bold rounded-lg bg-slate-800 border border-white/10 text-slate-400 hover:text-white whitespace-nowrap';
+            return (
+                <div className="flex flex-wrap items-center gap-2 mt-2">
+                    <button type="button" className={btn} onClick={() => { apply(localStorage.getItem(userKey) || factory); notify('Default restored'); }}>↺ Default</button>
+                    <button type="button" className={btn} onClick={() => { localStorage.setItem(userKey, value); setHasCustom(true); notify('Saved as your default'); }}>💾 Save as Default</button>
+                    {hasCustom && (
+                        <button type="button" className={btn} onClick={() => { localStorage.removeItem(userKey); setHasCustom(false); apply(factory); notify('Original prompt restored'); }}>↺ Original</button>
+                    )}
+                    {flash && <span className="text-xs font-bold text-green-400">✓ {flash}</span>}
+                </div>
+            );
+        }
+
         function App() {
             // 🆕 V11.17: Supabase credentials configurable in Settings (with defaults for immediate functionality)
             // Note: Anon key is public by design and safe to include in frontend code
@@ -122,8 +147,8 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
 - Keep your turns short and conversational. Let me do most of the talking.
 - Work through the words gradually and do not repeat the same one too often.`];
             if (OLD_DEFAULT_TUTOR_PROMPTS.includes(localStorage.getItem('tutor_prompt'))) localStorage.removeItem('tutor_prompt');
-            const [tutorPrompt, setTutorPrompt] = useState(localStorage.getItem('tutor_prompt') || DEFAULT_TUTOR_PROMPT);
-            const [writingPrompt, setWritingPrompt] = useState(localStorage.getItem('writing_prompt') || DEFAULT_WRITING_PROMPT); // 🆕 V15.14
+            const [tutorPrompt, setTutorPrompt] = useState(localStorage.getItem('tutor_prompt') || localStorage.getItem('tutor_prompt__default') || DEFAULT_TUTOR_PROMPT);
+            const [writingPrompt, setWritingPrompt] = useState(localStorage.getItem('writing_prompt') || localStorage.getItem('writing_prompt__default') || DEFAULT_WRITING_PROMPT); // 🆕 V15.14
             const [geminiLiveVoice, setGeminiLiveVoice] = useState(localStorage.getItem('gemini_live_voice') || '');
             const [showLiveModal, setShowLiveModal] = useState(false);
             const [liveFilter, setLiveFilter] = useState('favourites');
@@ -133,6 +158,7 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             const [liveEval, setLiveEval] = useState(null); // null | { loading, error, rows: [...] }
             const liveSessionRef = useRef(null);
             const [voiceTestBusy, setVoiceTestBusy] = useState(false); // 🆕 V15.13
+            const [livePaused, setLivePaused] = useState(false); // 🆕 V15.16
             const [liveMode, setLiveMode] = useState(localStorage.getItem('live_mode') || 'voice'); // 🆕 V15.06: voice | text
             const [liveInput, setLiveInput] = useState('');
             const liveTextPromptRef = useRef('');
@@ -153,7 +179,7 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
 
             // 🆕 V11.13: Web Search prompt for Perplexity/ChatGPT/Claude
             const [aiSearchPrompt, setAiSearchPrompt] = useState(
-                localStorage.getItem('ai_search_prompt') || 'For the English word/expression "{word}", provide:\n· Meaning.\n· Family: provide if the "{word}" is a noun, adjective, phrasal verb, idiom, etc.\n· Synonyms: some exact British English synonyms.\n· Context: Some natural sentences using this "{word}" in a sentence in British English.\n· Level: give the related level according to the Cambridge school.\n· Usage frequency: Based on corpus frequency (BNC/COCA), classify "{word}" as: very common (top 3000) / common (top 10000) / uncommon / rare. Frequency only, not register. If there is a more commonly used EXACT synonym (truly interchangeable, same meaning), indicate it. Do NOT suggest near-synonyms.'
+                localStorage.getItem('ai_search_prompt') || localStorage.getItem('ai_search_prompt__default') || DEFAULT_AI_SEARCH_PROMPT
             );
             
             // 🆕 V11.9: Undo history (stores last change for each word)
@@ -411,6 +437,7 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
                 setLiveError('');
                 setLiveTranscript([]);
                 setLiveEval(null);
+                setLivePaused(false);
                 setLiveStatus('loading');
 
                 const words = await loadPracticeWords(filter);
@@ -473,9 +500,9 @@ WRITTEN CHAT RULES:
                 if (liveAudioRef.current.audio) { liveAudioRef.current.audio.pause(); liveAudioRef.current.audio = null; }
                 if ('speechSynthesis' in window) window.speechSynthesis.cancel();
             }
-            async function speakLiveReply(text) {
+            async function speakLiveReply(text, force = false) {
                 stopLiveSpeech();
-                if (liveMutedRef.current || !text) return;
+                if ((liveMutedRef.current && !force) || !text) return;
                 const clean = text.replace(/[*_#`]/g, '');
                 const useGroq = preferredVoice.startsWith('groq-') && groqApiKey.trim();
                 if (!useGroq) { speakBrowserTTS(clean, 1.0, false); return; }
@@ -1517,7 +1544,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const [spellCheckResult, setSpellCheckResult] = useState(null); // 🆕 V11.96
             const [spellCheckLoading, setSpellCheckLoading] = useState(false); // 🆕 V11.96 // 🆕 V11.93: Independent AI toggle for Find & Merge
             const [addModalAIMode, setAddModalAIMode] = useState(false); // 🆕 V11.93: Independent AI toggle for Add modal
-            const [magicFillPrompt, setMagicFillPrompt] = useState(localStorage.getItem('magic_fill_prompt') || 'For the English word/expression "{word}", provide:\n\n1. SYNONYMS: ONLY a comma-separated list of 2-4 British English synonyms — terms only, no explanation or commentary\n   - IMPORTANT: Synonyms MUST match the same grammatical FAMILY as "{word}"\n   - Example: If "{word}" is a phrasal verb, give phrasal verb synonyms\n   - Example: If "{word}" is an idiom, give idiomatic expression synonyms\n\n2. CONTEXT: A natural sentence (12-15 words) using EXACTLY "{word}" in British English\n   ⛔ CRITICAL: You MUST use the EXACT word/phrase "{word}" in your sentence\n   ⛔ DO NOT use synonyms - use "{word}" EXACTLY as written\n   ⛔ DO NOT substitute with similar words\n   ✅ EXAMPLE: If word is "suck at", sentence MUST contain "suck at" or "sucked at"\n   ✅ EXAMPLE: If word is "keep in check", sentence MUST contain "keep in check"\n   - The sentence should demonstrate correct grammatical function\n   - Make it sound natural and conversational\n\n3. FAMILY: Choose ONE that matches the PRIMARY grammatical function:\n   - Noun: Names a thing/person/concept\n   - Adjective: Describes a noun\n   - Adverb: Modifies verb/adjective (often ends in -ly)\n   - Verb: Action or state word\n   - Phrasal Verb: Verb + preposition (give up, look after)\n   - Idiom: Fixed expression with non-literal meaning (piece of cake, break the ice)\n   - Preposition: Word showing relationship (in, on, at, by, with, about)\n   - Chunk: Multi-word expression or collocation\n\nREMINDER: The context sentence MUST include "{word}" exactly - no synonyms!\n\nRespond ONLY in this exact JSON format (no markdown, no backticks):\n{\n  "synonyms": "synonym1, synonym2, synonym3",\n  "context": "Example sentence with {word} here.",\n  "family": "Noun",\n  "usage": "very common|common|uncommon|rare",\n  "alternative": "more commonly used word/phrase, or empty string if already very common"\n}');
+            const [magicFillPrompt, setMagicFillPrompt] = useState(localStorage.getItem('magic_fill_prompt') || localStorage.getItem('magic_fill_prompt__default') || DEFAULT_MAGIC_FILL_PROMPT);
             
             // 🆕 V11.2: New states
             // 🆕 V11.24: Search mode (0=vocabulary only, 1=vocabulary+synonyms, 2=AI Deep Search)
@@ -6950,7 +6977,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.14</span>
+                                        English Booster <span className="version-text">v15.16</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -7448,6 +7475,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             placeholder="Enter your custom prompt for Magic Fill..."
                                         />
                                         <p className="text-xs text-slate-500 mt-2">Customize how AI generates vocabulary data. Use {'{word}'} to insert the word being processed.</p>
+                                        <PromptActions storageKey="magic_fill_prompt" factory={DEFAULT_MAGIC_FILL_PROMPT} value={magicFillPrompt} setValue={setMagicFillPrompt} />
                                     </div>
                                     
                                     {/* 🆕 V11.55: Web Search Prompt for Perplexity in dictionary modal */}
@@ -7464,6 +7492,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             placeholder="For the English word/expression {word}, provide meaning, synonyms, context..."
                                         />
                                         <p className="text-xs text-slate-500 mt-2">This prompt is used when opening Perplexity AI from the dictionary modal 📖. Use {'{word}'} as placeholder.</p>
+                                        <PromptActions storageKey="ai_search_prompt" factory={DEFAULT_AI_SEARCH_PROMPT} value={aiSearchPrompt} setValue={setAiSearchPrompt} />
                                     </div>
                                     
                                     {/* 🆕 V11.7: Voice selection */}
@@ -7586,12 +7615,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     />
                                                     <div className="flex items-center gap-2 mt-2">
                                                         <p className="text-xs text-slate-500 flex-1">How the voice tutor should behave. The word list is added automatically, and the tutor is always told not to grade you — the app does that from the transcript.</p>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => { setTutorPrompt(DEFAULT_TUTOR_PROMPT); localStorage.removeItem('tutor_prompt'); }}
-                                                            className="px-3 py-1.5 text-xs font-bold rounded-lg bg-slate-800 border border-white/10 text-slate-400 hover:text-white whitespace-nowrap"
-                                                        >↺ Default</button>
                                                     </div>
+                                                    <PromptActions storageKey="tutor_prompt" factory={DEFAULT_TUTOR_PROMPT} value={tutorPrompt} setValue={setTutorPrompt} />
                                                 </div>
                                                 <div>
                                                     <label className="text-[10px] uppercase font-black text-slate-500 mb-2 block tracking-widest">Writing tutor prompt</label>
@@ -7603,12 +7628,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     />
                                                     <div className="flex items-center gap-2 mt-2">
                                                         <p className="text-xs text-slate-500 flex-1">Style of the writing chat: questions, hints and corrections. The exercise rules (one word at a time, never revealing the word, hints, levels) are handled by the app.</p>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => { setWritingPrompt(DEFAULT_WRITING_PROMPT); localStorage.removeItem('writing_prompt'); }}
-                                                            className="px-3 py-1.5 text-xs font-bold rounded-lg bg-slate-800 border border-white/10 text-slate-400 hover:text-white whitespace-nowrap"
-                                                        >↺ Default</button>
                                                     </div>
+                                                    <PromptActions storageKey="writing_prompt" factory={DEFAULT_WRITING_PROMPT} value={writingPrompt} setValue={setWritingPrompt} />
                                                 </div>
                                                 <div>
                                                     <label className="text-[10px] uppercase font-black text-slate-500 mb-2 block tracking-widest">Gemini voice</label>
@@ -12143,7 +12164,9 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         ) : (
                                             <>
                                                 <p className="text-sm text-slate-400">
-                                                    Words were detected by searching what <b>you</b> actually said. Only those were judged by AI, and every verdict quotes your own sentence. Nothing is saved until you confirm.
+                                                    {liveMode === 'text'
+                                                        ? <>Result of each word you practised, with the proposed level change. Nothing is saved until you confirm.</>
+                                                        : <>Words were detected by searching what <b>you</b> actually said. Only those were judged by AI, and every verdict quotes your own sentence. Nothing is saved until you confirm.</>}
                                                 </p>
                                                 {liveEval.error && (
                                                     <div className="p-3 rounded-xl text-xs bg-orange-900/30 border border-orange-500/40 text-orange-300">The AI judgement failed ({liveEval.error}). Words you said are marked as unverified and no change is proposed.</div>
@@ -12154,9 +12177,9 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             correct:    ['✅ Used correctly', 'text-green-300 border-green-500/40 bg-green-900/20'],
                                                             incorrect:  ['❌ Used incorrectly', 'text-red-300 border-red-500/40 bg-red-900/20'],
                                                             guessed:    ['💡 Recognised (no sentence)', 'text-yellow-300 border-yellow-500/40 bg-yellow-900/20'],
-                                                            revealed:   ['❌ Not found (solution shown)', 'text-red-300 border-red-500/40 bg-red-900/20'],
+                                                            revealed:   ['❌ Failed (solution shown)', 'text-red-300 border-red-500/40 bg-red-900/20'],
                                                             unverified: ['❔ Unverified', 'text-orange-300 border-orange-500/40 bg-orange-900/20'],
-                                                            not_used:   ['— Not used', 'text-slate-500 border-slate-700 bg-slate-800/40']
+                                                            not_used:   ['Not used', 'text-slate-500 border-slate-700 bg-slate-800/40']
                                                         }[r.verdict];
                                                         const changeable = r.verdict !== 'not_used';
                                                         return (
@@ -12279,11 +12302,13 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             </div>
                                         )}
                                         {!liveStatus.startsWith('text') && <div className={`text-center py-2 rounded-xl font-bold text-sm ${
+                                            livePaused ? 'bg-yellow-500/20 text-yellow-300' :
                                             liveStatus === 'listening' ? 'bg-red-500/20 text-red-400' :
                                             liveStatus === 'speaking'  ? 'bg-blue-500/20 text-blue-400' :
                                             'bg-slate-800 text-slate-400 animate-pulse'
                                         }`}>
-                                            {liveStatus === 'listening'    ? '🔴 Listening — just talk' :
+                                            {livePaused                    ? '⏸ Paused — the tutor can’t hear you' :
+                                             liveStatus === 'listening'    ? '🔴 Listening — just talk' :
                                              liveStatus === 'speaking'     ? '🔊 Speaking — you can interrupt' :
                                              liveStatus === 'reconnecting' ? '🔄 Reconnecting...' :
                                              liveStatus === 'loading'      ? '⏳ Loading words...' :
@@ -12307,12 +12332,12 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             <div className="text-xs font-black uppercase tracking-widest text-slate-500">Word {liveCards.length} / {liveWordsRef.current.length}</div>
                                                         )}
                                                         {current && current.messages.map((msg, i) => (
-                                                            <div key={i} className={`p-3 rounded-xl text-sm ${msg.hint ? 'bg-yellow-900/20 border border-yellow-600/30 text-yellow-100' : msg.role === 'assistant' ? 'bg-teal-900/30 border border-teal-700/30 text-teal-200' : 'bg-slate-800 border border-slate-700 text-slate-200 ml-6'}`}>{msg.hint ? `💡 ${msg.text}` : msg.text}</div>
+                                                            <div key={i} onClick={msg.role === 'assistant' ? () => speakLiveReply(msg.text, true) : undefined} title={msg.role === 'assistant' ? 'Click to listen again' : undefined} className={`p-3 rounded-xl text-sm ${msg.role === 'assistant' ? 'cursor-pointer hover:brightness-125' : ''} ${msg.hint ? 'bg-yellow-900/20 border border-yellow-600/30 text-yellow-100' : msg.role === 'assistant' ? 'bg-teal-900/30 border border-teal-700/30 text-teal-200' : 'bg-slate-800 border border-slate-700 text-slate-200 ml-6'}`}>{msg.hint ? `💡 ${msg.text}` : msg.text}</div>
                                                         ))}
                                                         {current && current.result && (
                                                             <div className={`p-4 rounded-xl border text-sm ${current.result.type === 'correct' ? 'bg-green-900/30 border-green-500/50 text-green-200' : 'bg-red-900/30 border-red-500/50 text-red-200'}`}>
                                                                 <div className="font-black text-base mb-1">
-                                                                    {icon(current.result)} {current.result.type === 'correct' ? 'Correct' : current.result.type === 'incorrect' ? 'Right word, used incorrectly' : 'Not found'}: <span className="underline">{current.word.vocabulary}</span>
+                                                                    {icon(current.result)} {current.result.type === 'correct' ? 'Correct' : current.result.type === 'incorrect' ? 'Right word, used incorrectly' : 'Failed — the answer was'}: <span className="underline">{current.word.vocabulary}</span>
                                                                 </div>
                                                                 {current.result.note && <div>{current.result.note}</div>}
                                                                 <div className="mt-2 text-xs font-black uppercase tracking-widest">
@@ -12324,8 +12349,11 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     </>
                                                 );
                                             })() : liveTranscript.map((msg, i) => (
-                                                <div key={i} className={`p-3 rounded-xl text-sm ${msg.role === 'assistant' ? 'bg-teal-900/30 border border-teal-700/30 text-teal-200' : 'bg-slate-800 border border-slate-700 text-slate-200 ml-6'}`}>
-                                                    <span className="text-xs font-black uppercase text-slate-500 block mb-1">{msg.role === 'assistant' ? '🤖 Tutor' : '🎤 You'}</span>
+                                                <div key={msg.id || i}
+                                                    onClick={msg.role === 'assistant' && msg.hasAudio ? () => liveSessionRef.current && liveSessionRef.current.replay(msg.id) : undefined}
+                                                    title={msg.role === 'assistant' && msg.hasAudio ? 'Click to listen again' : undefined}
+                                                    className={`p-3 rounded-xl text-sm ${msg.role === 'assistant' ? 'bg-teal-900/30 border border-teal-700/30 text-teal-200' : 'bg-slate-800 border border-slate-700 text-slate-200 ml-6'} ${msg.role === 'assistant' && msg.hasAudio ? 'cursor-pointer hover:brightness-125' : ''}`}>
+                                                    <span className="text-xs font-black uppercase text-slate-500 block mb-1">{msg.role === 'assistant' ? <>🤖 Tutor{msg.hasAudio ? ' · 🔁' : ''}</> : '🎤 You'}</span>
                                                     {msg.text}
                                                 </div>
                                             ))}
@@ -12340,23 +12368,44 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 {(() => {
                                                     const current = liveCards[liveCards.length - 1];
                                                     const used = current ? current.hints.length : 0;
-                                                    return used < MAX_HINTS ? (
-                                                        <button type="button" disabled={liveStatus !== 'text' || !current} onClick={requestTextHint}
-                                                            className="px-3 rounded-xl font-black text-sm bg-yellow-600/80 hover:bg-yellow-500 text-white disabled:opacity-50 whitespace-nowrap">💡 Hint ({MAX_HINTS - used})</button>
-                                                    ) : (
-                                                        <button type="button" disabled={liveStatus !== 'text'} onClick={revealTextWord}
-                                                            className="px-3 rounded-xl font-black text-sm bg-slate-700 hover:bg-slate-600 text-white disabled:opacity-50 whitespace-nowrap">🏳️ Reveal</button>
+                                                    return (
+                                                        <button type="button" disabled={liveStatus !== 'text' || !current || used >= MAX_HINTS} onClick={requestTextHint}
+                                                            className="px-3 rounded-xl font-black text-sm bg-yellow-600/80 hover:bg-yellow-500 text-white disabled:opacity-40 whitespace-nowrap">💡 Hint ({MAX_HINTS - used})</button>
                                                     );
                                                 })()}
                                                 <button type="submit" disabled={liveStatus !== 'text'} className="px-4 bg-teal-600 text-white font-black rounded-xl disabled:opacity-50">Send</button>
                                             </form>
                                         )}
-                                        <button
-                                            onClick={() => stopLiveSession()}
-                                            className="w-full py-3 bg-red-600 hover:bg-red-500 text-white font-black rounded-2xl uppercase tracking-wide transition-all"
-                                        >
-                                            ⏹ Stop & see summary
-                                        </button>
+                                        {liveMode !== 'text' && ['listening', 'speaking'].includes(liveStatus) && (
+                                            <form className="flex gap-2" onSubmit={e => { e.preventDefault(); if (liveInput.trim() && liveSessionRef.current && liveSessionRef.current.sendText(liveInput)) setLiveInput(''); }}>
+                                                <button type="button"
+                                                    onClick={() => { const p = !livePaused; setLivePaused(p); liveSessionRef.current && liveSessionRef.current.setPaused(p); }}
+                                                    title={livePaused ? 'Resume listening' : 'Pause listening'}
+                                                    className={`px-3 rounded-xl font-black text-sm whitespace-nowrap ${livePaused ? 'bg-yellow-600 text-white' : 'bg-slate-800 text-slate-300 hover:text-white'}`}>{livePaused ? '▶ Resume' : '⏸ Pause'}</button>
+                                                <input value={liveInput} onChange={e => setLiveInput(e.target.value)}
+                                                    placeholder="…or type your answer"
+                                                    className="flex-1 p-3 rounded-xl text-sm" />
+                                                <button type="submit" className="px-4 bg-teal-600 text-white font-black rounded-xl">Send</button>
+                                            </form>
+                                        )}
+                                        <div className="flex gap-3">
+                                            {liveMode === 'text' && (
+                                                <button
+                                                    type="button"
+                                                    onClick={revealTextWord}
+                                                    disabled={liveStatus !== 'text' || !liveCards.length || !!liveCards[liveCards.length - 1].result}
+                                                    className="flex-1 py-3 bg-slate-700 hover:bg-slate-600 text-white font-black rounded-2xl uppercase tracking-wide transition-all disabled:opacity-40"
+                                                >
+                                                    🏳️ Give up
+                                                </button>
+                                            )}
+                                            <button
+                                                onClick={() => stopLiveSession()}
+                                                className="flex-1 py-3 bg-red-600 hover:bg-red-500 text-white font-black rounded-2xl uppercase tracking-wide transition-all"
+                                            >
+                                                ⏹ Stop & see summary
+                                            </button>
+                                        </div>
                                     </div>
                                 )}
                             </div>
