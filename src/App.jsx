@@ -469,20 +469,24 @@ ALTER TABLE vocabulary_v4
                     toReview = (pw || []).filter(w => (verifyReady && w.verify_status === 'review') || !w.synonyms || !w.context || !w.family);
                     queueVerify(pw || []);
                 }
-                setToday({
+                const todayState = {
                     plan, status, names, toReview,
                     forecast: dueForecast(words, 7),
                     streak,
                     week: words.filter(w => w.last_practiced_date && Date.now() - new Date(w.last_practiced_date).getTime() < 7 * 86400000).length,
                     automatic: words.filter(isAutomatic).length,
                     levels, total: words.length
-                });
+                };
+                setToday(todayState);
+                return todayState;
             }
             useEffect(() => { if (memoryState === 'ready') loadToday(); }, [memoryState]);
 
             // 🆕 V16.3: run one step of today's session with exactly its words
             async function startTodayStep(step) {
                 todayRunRef.current = true;
+                todayStepRef.current = step;
+                clearTimeout(todayAutoRef.current);
                 const { data } = await supabase.from('vocabulary_v4').select('*').in('id', step.ids).is('deleted_at', null);
                 const list = data || [];
                 if (!list.length) return;
@@ -2215,11 +2219,36 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const [showWriting, setShowWriting] = useState(false);
             // 🆕 V16.5: guided session — when the exercise of a Today step closes, come back to Today
             const todayRunRef = useRef(false);
+            const todayStepRef = useRef(null);
+            const todayAutoRef = useRef(null);
+            const reviewFromTodayRef = useRef(false); // 🆕 V16.10: word opened from Today's ⚠ list
             const exerciseOpen = showFlashcards || showTranslation || showLiveModal || showSelection || showGuesswork || showDictation || showWriting;
             const exerciseWasOpenRef = useRef(false);
+            const editWasOpenRef = useRef(false);
+            useEffect(() => {
+                if (editWasOpenRef.current && !showAddModal && reviewFromTodayRef.current) {
+                    reviewFromTodayRef.current = false;
+                    setShowToday(true);
+                }
+                editWasOpenRef.current = showAddModal;
+            }, [showAddModal]);
             useEffect(() => {
                 if (exerciseWasOpenRef.current && !exerciseOpen && todayRunRef.current) {
-                    loadToday().then(() => setShowToday(true));
+                    // 🆕 V16.10: step finished → show Today for a moment, then start the next step by itself
+                    const ran = todayStepRef.current;
+                    loadToday().then(t => {
+                        setShowToday(true);
+                        if (!t || !ran) return;
+                        const steps = t.plan.steps;
+                        const idx = steps.findIndex(st => st.key === ran.key);
+                        const finished = idx >= 0 && t.status[idx] && t.status[idx].done;
+                        const nextIdx = steps.findIndex((st, i) => !t.status[i].done);
+                        if (!finished || nextIdx === -1) return;
+                        clearTimeout(todayAutoRef.current);
+                        todayAutoRef.current = setTimeout(() => {
+                            if (todayRunRef.current) startTodayStep(steps[nextIdx]);
+                        }, 1800);
+                    });
                 }
                 exerciseWasOpenRef.current = exerciseOpen;
             }, [exerciseOpen]);
@@ -4269,6 +4298,8 @@ Return ONLY valid JSON, no explanation.` }],
                     if (flashcardIndex < flashcardWords.length - 1) {
                         setFlashcardIndex(flashcardIndex + 1);
                         setIsFlipped(false);
+                    } else if (todayRunRef.current) {
+                        setTimeout(() => setShowFlashcards(false), 500); // 🆕 V16.10: last card → back to Today, next step
                     }
                 } catch (error) {
                     console.error('Error setting difficulty:', error);
@@ -7544,7 +7575,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v16.9</span>
+                                        English Booster <span className="version-text">v16.10</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -13147,13 +13178,13 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V16.3: Today — guided session */}
                     {showToday && (
-                        <div className="fixed inset-0 bg-black/90 z-[110] flex items-center justify-center p-2 sm:p-4" onClick={() => { todayRunRef.current = false; setShowToday(false); }}>
+                        <div className="fixed inset-0 bg-black/90 z-[110] flex items-center justify-center p-2 sm:p-4" onClick={() => { todayRunRef.current = false; clearTimeout(todayAutoRef.current); setShowToday(false); }}>
                             <div className="glass-card p-4 sm:p-8 rounded-3xl w-full max-w-2xl overflow-y-auto custom-scroll space-y-4" style={{maxHeight: '96dvh'}} onClick={e => e.stopPropagation()}>
                                 <div className="flex justify-between items-center">
                                     <h2 className="text-xl sm:text-2xl font-black main-gradient uppercase italic">📅 Today</h2>
                                     <div className="flex items-center gap-3">
                                         <button type="button" onClick={() => setShowLearningInfo(true)} className="text-xs font-bold text-teal-300 hover:text-white">ℹ️ How it works</button>
-                                        <button onClick={() => { todayRunRef.current = false; setShowToday(false); }} className="text-slate-400 hover:text-white text-3xl">&times;</button>
+                                        <button onClick={() => { todayRunRef.current = false; clearTimeout(todayAutoRef.current); setShowToday(false); }} className="text-slate-400 hover:text-white text-3xl">&times;</button>
                                     </div>
                                 </div>
                                 {!today ? <div className="text-center py-8 text-slate-400 animate-pulse">Preparing your session…</div> : (() => {
@@ -13183,7 +13214,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     <div className="text-[11px] text-orange-200/80 mb-2">The background check found a problem in the data you have saved now (shown next to each word). Tap a word: ✨ shows why, and proposes a corrected version. Nothing changes until you accept.</div>
                                                     <div className="flex flex-wrap gap-1.5">
                                                         {today.toReview.map(w => (
-                                                            <button key={w.id} title={(!w.synonyms || !w.context || !w.family) ? 'Missing data' : (() => { try { return JSON.parse(w.verify_notes || '[]').map(i => `${i.field}: ${i.problem}`).join('\n'); } catch (e) { return ''; } })()} onClick={() => { setShowToday(false); openWordWithVerify(w); }} className="text-[11px] px-2 py-1 rounded-full bg-orange-500/20 border border-orange-400/40 hover:bg-orange-500/40">✨ {w.vocabulary} <span className="opacity-70">· {(!w.synonyms || !w.context || !w.family) ? 'missing data' : [...new Set((() => { try { return JSON.parse(w.verify_notes || '[]').map(i => i.field); } catch (e) { return []; } })())].join(', ') || 'check'}</span></button>
+                                                            <button key={w.id} title={(!w.synonyms || !w.context || !w.family) ? 'Missing data' : (() => { try { return JSON.parse(w.verify_notes || '[]').map(i => `${i.field}: ${i.problem}`).join('\n'); } catch (e) { return ''; } })()} onClick={() => { setShowToday(false); reviewFromTodayRef.current = true; openWordWithVerify(w); }} className="text-[11px] px-2 py-1 rounded-full bg-orange-500/20 border border-orange-400/40 hover:bg-orange-500/40">✨ {w.vocabulary} <span className="opacity-70">· {(!w.synonyms || !w.context || !w.family) ? 'missing data' : [...new Set((() => { try { return JSON.parse(w.verify_notes || '[]').map(i => i.field); } catch (e) { return []; } })())].join(', ') || 'check'}</span></button>
                                                         ))}
                                                     </div>
                                                 </div>
