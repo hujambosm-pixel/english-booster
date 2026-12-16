@@ -73,9 +73,41 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
                 const anim = el.animate([
                     { transform: 'translate(-50%, -50%) scale(0.3) rotate(0deg)', opacity: 1 },
                     { transform: `translate(calc(-50% + ${Math.cos(angle) * dist}px), calc(-50% + ${Math.sin(angle) * dist + (big ? 80 : 40)}px)) scale(1) rotate(${Math.random() * 360 - 180}deg)`, opacity: 0 }
-                ], { duration: 900 + Math.random() * 700, easing: 'cubic-bezier(.15,.7,.3,1)' });
+                ], { duration: 1800 + Math.random() * 1000, easing: 'cubic-bezier(.15,.7,.3,1)' });
                 anim.onfinish = () => el.remove();
             }
+        }
+
+        // 🆕 V15.19: big word banner — green and rising when right, red and sinking when wrong
+        function wordFx(text, good, sub = '') {
+            if (typeof document === 'undefined' || !document.body.animate || !text) return;
+            const el = document.createElement('div');
+            el.innerHTML = `<div style="font-size:42px;font-weight:900;line-height:1.1">${good ? '✅' : '❌'} ${text.replace(/</g, '&lt;')}</div>${sub ? `<div style="font-size:20px;font-weight:800;margin-top:6px">${sub.replace(/</g, '&lt;')}</div>` : ''}`;
+            Object.assign(el.style, {
+                position: 'fixed', left: '50%', top: '45%', zIndex: 10000, pointerEvents: 'none', textAlign: 'center',
+                padding: '18px 30px', borderRadius: '24px', whiteSpace: 'nowrap',
+                color: good ? '#bbf7d0' : '#fecaca',
+                background: good ? 'rgba(22,101,52,0.92)' : 'rgba(127,29,29,0.92)',
+                border: `3px solid ${good ? '#4ade80' : '#f87171'}`,
+                boxShadow: `0 0 60px ${good ? 'rgba(74,222,128,0.6)' : 'rgba(248,113,113,0.6)'}`
+            });
+            document.body.appendChild(el);
+            const frames = good ? [
+                { transform: 'translate(-50%, -50%) scale(0.4)', opacity: 0 },
+                { transform: 'translate(-50%, -50%) scale(1.15)', opacity: 1, offset: 0.15 },
+                { transform: 'translate(-50%, -50%) scale(1)', opacity: 1, offset: 0.3 },
+                { transform: 'translate(-50%, -50%) scale(1)', opacity: 1, offset: 0.7 },
+                { transform: 'translate(-50%, -220%) scale(0.9)', opacity: 0 }
+            ] : [
+                { transform: 'translate(-50%, -50%) scale(0.4)', opacity: 0 },
+                { transform: 'translate(-50%, -50%) scale(1.1)', opacity: 1, offset: 0.12 },
+                { transform: 'translate(-54%, -50%) scale(1)', opacity: 1, offset: 0.2 },
+                { transform: 'translate(-46%, -50%) scale(1)', opacity: 1, offset: 0.28 },
+                { transform: 'translate(-53%, -50%) scale(1)', opacity: 1, offset: 0.36 },
+                { transform: 'translate(-50%, -50%) scale(1)', opacity: 1, offset: 0.7 },
+                { transform: 'translate(-50%, 120%) scale(0.85)', opacity: 0 }
+            ];
+            el.animate(frames, { duration: 3000, easing: 'ease-in-out' }).onfinish = () => el.remove();
         }
 
         // 🆕 V15.16: ↺ Default / 💾 Save as Default / ↺ Original for every editable prompt.
@@ -518,6 +550,7 @@ WRITTEN CHAT RULES:
                             if (hits.length && !liveSeenRef.current.has(vocab)) {
                                 liveSeenRef.current.add(vocab);
                                 celebrate('small');
+                                wordFx(vocab, true, 'you used it!');
                                 setLiveToast(`🎯 ${vocab}`);
                                 setTimeout(() => setLiveToast(''), 2500);
                             }
@@ -565,8 +598,20 @@ WRITTEN CHAT RULES:
                             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${groqApiKey.trim()}` },
                             body: JSON.stringify({ model: GROQ_MODEL_TTS, input: chunk.trim(), voice: preferredVoice.replace('groq-', ''), response_format: 'wav' })
                         });
-                        if (!resp.ok) throw new Error('Groq TTS ' + resp.status);
-                        const url = URL.createObjectURL(await resp.blob());
+                        let ok = resp;
+                        if (resp.status === 429) {
+                            // 🆕 V15.19: Groq voice allows ~10 requests/min — wait and retry rather than changing voice
+                            const wait = Math.min(Number(resp.headers.get('retry-after')) || 6, 12) * 1000;
+                            await new Promise(r => setTimeout(r, wait));
+                            if (token !== liveAudioRef.current.token) return;
+                            ok = await fetch('https://api.groq.com/openai/v1/audio/speech', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${groqApiKey.trim()}` },
+                                body: JSON.stringify({ model: GROQ_MODEL_TTS, input: chunk.trim(), voice: preferredVoice.replace('groq-', ''), response_format: 'wav' })
+                            });
+                        }
+                        if (!ok.ok) throw new Error('Groq TTS ' + ok.status);
+                        const url = URL.createObjectURL(await ok.blob());
                         if (token !== liveAudioRef.current.token) return;
                         const audio = new Audio(url);
                         liveAudioRef.current.audio = audio;
@@ -574,6 +619,8 @@ WRITTEN CHAT RULES:
                         URL.revokeObjectURL(url);
                     } catch (e) {
                         console.warn('[Text chat] Groq TTS failed, using browser voice', e);
+                        setLiveToast('🔈 Groq voice unavailable right now — using the browser voice');
+                        setTimeout(() => setLiveToast(''), 3500);
                         if (token === liveAudioRef.current.token) speakBrowserTTS(chunks.slice(chunks.indexOf(chunk)).join(' '), 1.0, false);
                         return;
                     }
@@ -653,7 +700,10 @@ WRITTEN CHAT RULES:
                 const to = writingLevel(from, type, card.hints.length);
                 card.result = { type, note, from, to };
                 commitCards(cards);
-                if (type === 'correct') celebrate(card.hints.length === 0 ? 'big' : 'small'); // 🆕 V15.18
+                // 🆕 V15.19: visible feedback for right AND wrong answers
+                const levelSub = to && to !== from ? `${from || '—'} → ${to} ${levelArrow(from, to)}` : (from ? `${from} =` : '');
+                if (type === 'correct') { celebrate(card.hints.length === 0 ? 'big' : 'small'); wordFx(card.word.vocabulary, true, levelSub); }
+                else wordFx(card.word.vocabulary, false, levelSub);
             }
 
             async function submitTextAnswer(answer) {
@@ -7045,7 +7095,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.18</span>
+                                        English Booster <span className="version-text">v15.19</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
