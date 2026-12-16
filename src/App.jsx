@@ -336,6 +336,7 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
 
             // 🆕 V16.3: run one step of today's session with exactly its words
             async function startTodayStep(step) {
+                todayRunRef.current = true;
                 const { data } = await supabase.from('vocabulary_v4').select('*').in('id', step.ids).is('deleted_at', null);
                 const list = data || [];
                 if (!list.length) return;
@@ -2065,6 +2066,16 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             
             // 🆕 V13.7: Writing exercise states
             const [showWriting, setShowWriting] = useState(false);
+            // 🆕 V16.5: guided session — when the exercise of a Today step closes, come back to Today
+            const todayRunRef = useRef(false);
+            const exerciseOpen = showFlashcards || showTranslation || showLiveModal || showSelection || showGuesswork || showDictation || showWriting;
+            const exerciseWasOpenRef = useRef(false);
+            useEffect(() => {
+                if (exerciseWasOpenRef.current && !exerciseOpen && todayRunRef.current) {
+                    loadToday().then(() => setShowToday(true));
+                }
+                exerciseWasOpenRef.current = exerciseOpen;
+            }, [exerciseOpen]);
             const [writingWords, setWritingWords] = useState([]);
             const [writingText, setWritingText] = useState('');
             const [writingFeedback, setWritingFeedback] = useState(null);
@@ -7359,7 +7370,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             or resizes. Click opens the explainer modal. */}
                         {/* 🆕 V14.96: header corner cluster — review round-trip beside the AI status
                             badge, absolutely positioned so the filter row keeps its own space */}
-                        <div className="absolute top-2 right-3 lg:top-3 lg:right-5 z-40 flex flex-wrap items-center justify-end gap-1.5 max-w-[calc(100%-1.5rem)]">
+                        <div className="relative z-40 flex flex-wrap items-center justify-center gap-1.5 px-2 pt-2 pb-1 sm:p-0 sm:absolute sm:top-2 sm:right-3 lg:top-3 lg:right-5 sm:justify-end sm:max-w-[calc(100%-1.5rem)]">
                             <button
                                 type="button"
                                 onClick={exportForReview}
@@ -7406,7 +7417,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v16.3</span>
+                                        English Booster <span className="version-text">v16.5</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -7796,7 +7807,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     </main>
 
                     {showSettings && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-4 backdrop-blur-md">
+                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
                             <div className="glass-card p-10 rounded-[2.5rem] w-full max-w-2xl border-indigo-500/30 max-h-[90vh] overflow-y-auto custom-scroll">
                                 <h2 className="text-2xl font-black mb-8 main-gradient uppercase text-center italic">Booster Control</h2>
                                 <div className="space-y-6">
@@ -8139,7 +8150,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.59: Exercises Modal */}
                     {showExercisesModal && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-4 backdrop-blur-md">
+                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
                             <div className="glass-card p-10 rounded-[2.5rem] w-full max-w-3xl max-h-[90vh] overflow-y-auto">
                                 <div className="flex justify-between items-center mb-8">
                                     <h2 className="text-2xl font-black main-gradient uppercase text-center italic">🏋️ Choose Exercise</h2>
@@ -8242,11 +8253,11 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     )}
 
                     {showAddModal && (
-                        <div className="fixed inset-0 bg-black/95 z-[200] flex items-center justify-center p-4 backdrop-blur-md">
-                            <div className="glass-card rounded-[2.5rem] w-full max-w-2xl flex flex-col max-h-[90vh] overflow-hidden">
-                                <div className="flex justify-between items-center px-8 pt-8 pb-5 shrink-0 border-b border-white/5">
-                                    <h2 className="text-2xl font-black italic main-gradient uppercase tracking-widest">{editingWord ? 'Edit Word' : 'New Word'}</h2>
-                                    <div className="flex items-center gap-2">
+                        <div className="fixed inset-0 bg-black/95 z-[200] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
+                            <div className="glass-card rounded-3xl sm:rounded-[2.5rem] w-full max-w-2xl flex flex-col overflow-hidden" style={{maxHeight: '94dvh'}}>
+                                <div className="flex flex-wrap justify-between items-center gap-3 px-5 sm:px-8 pt-6 sm:pt-8 pb-4 sm:pb-5 shrink-0 border-b border-white/5">
+                                    <h2 className="text-xl sm:text-2xl font-black italic main-gradient uppercase tracking-widest whitespace-nowrap">{editingWord ? 'Edit Word' : 'New Word'}</h2>
+                                    <div className="flex flex-wrap items-center gap-2">
                                         {/* 🆕 V11.56: Dictionary button updated to use modal */}
                                         <button
                                             type="button"
@@ -8308,7 +8319,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             </button>
                                         )}
                                         
-                                        {editingWord && <span className="text-slate-500 text-xs font-mono">ID: {editingWord.id}</span>}
+                                        {editingWord && <span className="hidden sm:inline text-slate-500 text-xs font-mono">ID: {editingWord.id}</span>}
                                         {/* 🆕 V15.02: where this record's content came from. Per record,
                                             not per field. Same colours as the list dot so the visual
                                             criterion stays consistent. */}
@@ -9839,7 +9850,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.2: RECYCLE BIN MODAL */}
                     {showRecycleBin && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-4 backdrop-blur-md">
+                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
                             <div className="glass-card p-10 rounded-[2.5rem] w-full max-w-4xl border-red-500/30 max-h-[80vh] flex flex-col">
                                 <div className="flex justify-between items-center mb-6">
                                     <h2 className="text-2xl font-black main-gradient uppercase text-center italic">🗑️ Recycle Bin (48h)</h2>
@@ -9912,7 +9923,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.21: CHANGE HISTORY MODAL */}
                     {showChangeHistory && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-4 backdrop-blur-md">
+                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
                             {/* 🆕 V14.95: wider on desktop, and less padding on mobile so the usable
                                 width goes to the text rather than the frame */}
                             <div className="glass-card p-5 sm:p-8 lg:p-10 rounded-[2.5rem] w-full max-w-6xl border-blue-500/30 max-h-[85vh] flex flex-col">
@@ -12273,7 +12284,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.44: EXERCISE DRILL-DOWN MODAL - Practice Difficult Words */}
                     {showExerciseDrillDown && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-4 backdrop-blur-md overflow-y-auto">
+                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto">
                             <div className="glass-card p-10 rounded-[2.5rem] w-full max-w-5xl border-indigo-500/30 max-h-[85vh] flex flex-col">
                                 <div className="flex justify-between items-center mb-6">
                                     <div>
@@ -12458,7 +12469,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.47: Reset Confirmation Modal */}
                     {showResetConfirm && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-4 backdrop-blur-md">
+                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
                             <div className="glass-card p-8 rounded-3xl w-full max-w-2xl border-red-500/30">
                                 <div className="text-center">
                                     <div className="text-6xl mb-4">
@@ -12547,8 +12558,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.57: Dictionary Modal - Increased z-index to appear above all other modals */}
                     {showVoiceModal && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-4 backdrop-blur-md">
-                            <div className="glass-card p-8 rounded-[2.5rem] w-full max-w-lg flex flex-col gap-5" style={{maxHeight: '90vh'}}>
+                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
+                            <div className="glass-card p-5 sm:p-8 rounded-3xl sm:rounded-[2.5rem] w-full max-w-lg flex flex-col gap-5" style={{maxHeight: '90vh'}}>
                                 <div className="flex justify-between items-center">
                                     <h2 className="text-2xl font-black main-gradient uppercase italic">🎙️ Voice Mode</h2>
                                     <button onClick={stopVoiceSession} className="text-slate-400 hover:text-white text-3xl">&times;</button>
@@ -12933,13 +12944,13 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     )}
                     {/* 🆕 V16.3: Today — guided session */}
                     {showToday && (
-                        <div className="fixed inset-0 bg-black/90 z-[110] flex items-center justify-center p-2 sm:p-4" onClick={() => setShowToday(false)}>
+                        <div className="fixed inset-0 bg-black/90 z-[110] flex items-center justify-center p-2 sm:p-4" onClick={() => { todayRunRef.current = false; setShowToday(false); }}>
                             <div className="glass-card p-4 sm:p-8 rounded-3xl w-full max-w-2xl overflow-y-auto custom-scroll space-y-4" style={{maxHeight: '96dvh'}} onClick={e => e.stopPropagation()}>
                                 <div className="flex justify-between items-center">
                                     <h2 className="text-xl sm:text-2xl font-black main-gradient uppercase italic">📅 Today</h2>
                                     <div className="flex items-center gap-3">
                                         <button type="button" onClick={() => setShowLearningInfo(true)} className="text-xs font-bold text-teal-300 hover:text-white">ℹ️ How it works</button>
-                                        <button onClick={() => setShowToday(false)} className="text-slate-400 hover:text-white text-3xl">&times;</button>
+                                        <button onClick={() => { todayRunRef.current = false; setShowToday(false); }} className="text-slate-400 hover:text-white text-3xl">&times;</button>
                                     </div>
                                 </div>
                                 {!today ? <div className="text-center py-8 text-slate-400 animate-pulse">Preparing your session…</div> : (() => {
@@ -12996,14 +13007,17 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 </div>
                                             )}
 
+                                            {todayRunRef.current && !allDone && next > 0 && today.status[next - 1] && today.status[next - 1].done && (
+                                                <div className="p-3 rounded-xl bg-green-900/20 border border-green-500/30 text-green-200 text-sm text-center font-bold">✓ {steps[next - 1].title} done — next up: {steps[next].title}</div>
+                                            )}
                                             {steps.length > 0 && (allDone ? (
                                                 <div className="p-4 rounded-xl bg-green-900/30 border border-green-500/40 text-green-200 text-center font-black">🎉 Today's session is done. See you tomorrow!</div>
                                             ) : (
-                                                <button onClick={() => startTodayStep(steps[next])} className="w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase">
+                                                <button autoFocus onClick={() => startTodayStep(steps[next])} className="w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase">
                                                     ▶ {next === 0 && today.status.every(x => !x.done) ? "Start today's session" : `Continue: ${steps[next].title}`}
                                                 </button>
                                             ))}
-                                            <p className="text-[11px] text-slate-500 text-center">After each exercise, come back here: finished steps get their ✓ automatically. Every exercise you do freely also counts towards your memory.</p>
+                                            <p className="text-[11px] text-slate-500 text-center">When you close each exercise you come back here automatically; finished steps get their ✓. Every exercise you do freely also counts towards your memory.</p>
 
                                             <div>
                                                 <div className="text-[10px] uppercase font-black text-slate-500 tracking-widest mb-2">Coming up · words due each day</div>
@@ -13078,7 +13092,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     )}
 
                     {showTalkToMeModal && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-4 backdrop-blur-md">
+                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
                             <div className="glass-card p-10 rounded-[2.5rem] w-full max-w-lg">
                                 <div className="flex justify-between items-center mb-8">
                                     <h2 className="text-2xl font-black main-gradient uppercase italic">💬 Talk to me</h2>
@@ -13127,8 +13141,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     )}
 
                     {showDictionaryModal && (
-                        <div className="fixed inset-0 bg-black/95 z-[300] flex items-center justify-center p-4 backdrop-blur-md overflow-y-auto">
-                            <div className="glass-card p-8 rounded-3xl w-full max-w-2xl border-blue-500/30 my-8 max-h-[90vh] overflow-y-auto">
+                        <div className="fixed inset-0 bg-black/95 z-[300] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto">
+                            <div className="glass-card p-5 sm:p-8 rounded-3xl w-full max-w-2xl border-blue-500/30 my-4 sm:my-8 overflow-y-auto" style={{maxHeight: '94dvh'}}>
                                 <div className="flex justify-between items-center mb-6 sticky top-0 bg-slate-900/95 backdrop-blur-md pb-4 -mt-2 z-10">
                                     <h2 className="text-2xl font-black text-white">📖 Open in Dictionary</h2>
                                     <button onClick={() => setShowDictionaryModal(false)} className="text-slate-400 hover:text-white text-3xl">&times;</button>
@@ -13244,7 +13258,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                 
                                 <button
                                     onClick={() => setShowDictionaryModal(false)}
-                                    className="w-full mt-6 px-6 py-3 bg-slate-700 hover:bg-slate-600 text-white rounded-xl font-bold sticky bottom-0"
+                                    className="w-full mt-6 px-6 py-3 bg-slate-700 hover:bg-slate-600 text-white rounded-xl font-bold sticky bottom-0 shadow-[0_-16px_24px_rgba(15,23,42,0.95)]"
                                 >
                                     Cancel
                                 </button>
@@ -13254,7 +13268,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
 
                     {showSupabasePausedModal && (
-                        <div className="fixed inset-0 bg-black/95 z-[200] flex items-center justify-center p-4 backdrop-blur-md">
+                        <div className="fixed inset-0 bg-black/95 z-[200] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
                             <div className="glass-card p-10 rounded-[2.5rem] w-full max-w-lg border-yellow-500/30">
                                 <div className="flex items-center gap-3 mb-6">
                                     <span className="text-4xl">⚠️</span>
