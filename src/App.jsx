@@ -7288,7 +7288,11 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                 console.log('[Save] ai_source →', wordData.ai_source, provenanceReason);
                 // 🆕 V16.7: accepted in the ✨ panel → verified by you; edited by hand → checked again later
                 if (verifyReady) {
-                    if (verifyAcceptedRef.current) { wordData.verify_status = 'user'; wordData.verify_notes = null; wordData.verified_at = new Date().toISOString(); }
+                    if (verifyAcceptedRef.current) {
+                        wordData.verify_status = 'user'; wordData.verify_notes = null; wordData.verified_at = new Date().toISOString();
+                        const doneId = editingWord && editingWord.id;
+                        if (doneId) setToday(t => (t && t.toReview) ? { ...t, toReview: t.toReview.filter(x => x.id !== doneId) } : t);
+                    }
                     else if (somethingChanged) { wordData.verify_status = null; wordData.verify_notes = null; }
                     verifyAcceptedRef.current = false;
                 }
@@ -13086,13 +13090,25 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                 {verifyPanel.step === 'result' && (() => {
                                     const r = verifyPanel.result, ed = verifyPanel.edit, ex = verifyPanel.existing || {};
                                     const setEd = (k, v) => setVerifyPanel(p => ({ ...p, edit: { ...p.edit, [k]: v } }));
-                                    const Row = ({ label, k, children }) => (
+                                    // V16.8: why the CURRENT data was flagged ⚠ (background check), shown under each field
+                                    let flagged = [];
+                                    try { flagged = JSON.parse(ex.verify_notes || '[]') || []; } catch (e) {}
+                                    const known = ['family', 'synonyms', 'usage_level', 'context'];
+                                    const otherIssues = r.check.issues.filter(i => !known.includes(i.field));
+                                    const Row = ({ label, k, children }) => {
+                                        const now = r.check.issues.filter(i => i.field === k);
+                                        const was = flagged.filter(i => i.field === k);
+                                        return (
                                         <div>
                                             <div className="flex items-center justify-between"><span className="text-[10px] uppercase font-black text-slate-400 tracking-widest">{label}</span><span className="text-[10px] text-slate-500">{r.sources[k]}</span></div>
                                             {children}
+                                            {now.map((i, n) => <div key={n} className="text-[11px] text-orange-300 mt-1">⚠ {i.problem}{i.suggestion ? <> → <button type="button" onClick={() => setEd(k, i.suggestion)} className="underline hover:text-white">{i.suggestion}</button></> : ''}</div>)}
                                             {ex[k] && ex[k] !== ed[k] && <div className="text-[10px] text-slate-500 mt-1">Current: {ex[k]} <button type="button" onClick={() => setEd(k, ex[k])} className="text-teal-300 hover:text-white ml-1">keep current</button></div>}
+                                            {!ex[k] && k !== 'usage_level' && ex.vocabulary && <div className="text-[10px] text-orange-300/80 mt-1">Current: empty</div>}
+                                            {was.map((i, n) => <div key={n} className="text-[10px] text-orange-300/80 mt-0.5">Why the current one was flagged: {i.problem}</div>)}
                                         </div>
-                                    );
+                                        );
+                                    };
                                     return (
                                         <>
                                             {r.sense && <div className="text-xs text-slate-400">Meaning: <span className="text-slate-200">{r.sense.definition}</span> <span className="text-slate-500">({r.sense.pos})</span></div>}
@@ -13101,7 +13117,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             </Row>
                                             <Row label="Synonyms" k="synonyms">
                                                 <input value={ed.synonyms || ''} onChange={e => setEd('synonyms', e.target.value)} className="w-full mt-1 p-2 rounded-lg" />
-                                                {(r.check.removed || []).length > 0 && <div className="text-[10px] text-red-300 mt-1">Removed (another meaning): {r.check.removed.join(', ')}</div>}
+                                                {(r.check.removed || []).length > 0 && <div className="text-[10px] text-red-300 mt-1">Removed by the check (not exact for this meaning): {r.check.removed.map((x, n) => <button key={n} type="button" title="Add it back" onClick={() => setEd('synonyms', [ed.synonyms, x].filter(Boolean).join(', '))} className="underline hover:text-white mr-1">+ {x}</button>)}</div>}
                                             </Row>
                                             <Row label="Frequency" k="usage_level">
                                                 <select value={ed.usage_level || ''} onChange={e => setEd('usage_level', e.target.value)} className="w-full mt-1 p-2 rounded-lg font-bold">
@@ -13112,7 +13128,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 <textarea value={ed.context || ''} onChange={e => setEd('context', e.target.value)} rows="3" className="w-full mt-1 p-2 rounded-lg" />
                                             </Row>
                                             <div className={`p-3 rounded-xl border text-xs ${r.check.ok ? 'border-green-500/40 bg-green-900/20 text-green-200' : 'border-orange-500/40 bg-orange-900/20 text-orange-200'}`}>
-                                                {r.check.ok ? `✓ Independent check: no problems found${(r.check.removed || []).length ? ' after removing the synonyms above' : ''}.` : <>⚠ The check found something:<ul className="list-disc pl-4 mt-1">{r.check.issues.map((i, k) => <li key={k}>{i.field}: {i.problem}{i.suggestion ? ` → ${i.suggestion}` : ''}</li>)}</ul></>}
+                                                {r.check.ok ? `✓ This proposal passed the independent check${(r.check.removed || []).length ? ' (after removing the synonyms marked in red)' : ''}.` : <>⚠ The check still sees a problem — see the notes in orange under each field.{otherIssues.map((i, k) => <div key={k} className="mt-1">• {i.problem}</div>)}</>}
+                                                {flagged.length > 0 && <div className="mt-1 text-slate-400">Your current data was flagged ⚠ — the reasons are under each field. Accept replaces it.</div>}
                                                 {r.senseConfidence === 'low' && <div className="mt-1">The meaning was chosen with low confidence — please confirm it.</div>}
                                             </div>
                                             <div className="grid grid-cols-2 gap-2">
@@ -13162,10 +13179,10 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             {today.toReview && today.toReview.length > 0 && (
                                                 <div className="p-3 rounded-xl bg-orange-900/20 border border-orange-500/40 text-orange-200 text-sm">
                                                     <div className="font-black mb-1">⚠ {today.toReview.length} word{today.toReview.length > 1 ? 's' : ''} to check before practising</div>
-                                                    <div className="text-[11px] text-orange-200/80 mb-2">Missing data or something didn't match the dictionary. Tap a word to review it with ✨ — or just practise; nothing is changed without you.</div>
+                                                    <div className="text-[11px] text-orange-200/80 mb-2">The background check found a problem in the data you have saved now (shown next to each word). Tap a word: ✨ shows why, and proposes a corrected version. Nothing changes until you accept.</div>
                                                     <div className="flex flex-wrap gap-1.5">
                                                         {today.toReview.map(w => (
-                                                            <button key={w.id} onClick={() => { setShowToday(false); openWordWithVerify(w); }} className="text-[11px] px-2 py-1 rounded-full bg-orange-500/20 border border-orange-400/40 hover:bg-orange-500/40">✨ {w.vocabulary}</button>
+                                                            <button key={w.id} title={(!w.synonyms || !w.context || !w.family) ? 'Missing data' : (() => { try { return JSON.parse(w.verify_notes || '[]').map(i => `${i.field}: ${i.problem}`).join('\n'); } catch (e) { return ''; } })()} onClick={() => { setShowToday(false); openWordWithVerify(w); }} className="text-[11px] px-2 py-1 rounded-full bg-orange-500/20 border border-orange-400/40 hover:bg-orange-500/40">✨ {w.vocabulary} <span className="opacity-70">· {(!w.synonyms || !w.context || !w.family) ? 'missing data' : [...new Set((() => { try { return JSON.parse(w.verify_notes || '[]').map(i => i.field); } catch (e) { return []; } })())].join(', ') || 'check'}</span></button>
                                                         ))}
                                                     </div>
                                                 </div>
