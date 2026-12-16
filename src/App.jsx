@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V15.05
+import { lookupMeanings, enrichWord, pickSensePrompt, verifyStoredWord, measuredFrequency, FAMILIES as WORD_FAMILIES } from './wordData.js' // 🆕 V16.7
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
 import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE, buildDailyPlan, dueForecast, localDay } from './memory.js' // 🆕 V16.0
 import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty, findUnderstandingPairs, buildUnderstoodPrompt, verifyUnderstood, highlightSegments } from './vocabEvaluation.js' // 🆕 V15.05
@@ -159,6 +160,20 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             );
         }
 
+        // 🆕 V16.7: data verification badge (✅ you confirmed · 🤖 auto-checked · ⚠ to review)
+        function VerifyBadge({ w, big = false }) {
+            if (!w || !w.verify_status) return null;
+            const map = {
+                user: ['✅', 'Verified by you', 'border-green-500/40 text-green-300'],
+                auto: ['🤖', 'Auto-checked against the dictionary', 'border-sky-500/40 text-sky-300'],
+                review: ['⚠', 'To review', 'border-orange-500/50 text-orange-300 bg-orange-900/20']
+            }[w.verify_status];
+            if (!map) return null;
+            let notes = '';
+            try { notes = (JSON.parse(w.verify_notes || '[]') || []).map(i => `• ${i.field}: ${i.problem}${i.suggestion ? ` → ${i.suggestion}` : ''}`).join('\n'); } catch (e) {}
+            return <span title={`${map[1]}${notes ? '\n' + notes : ''}`} className={`text-[10px] font-black px-2 py-1 rounded border whitespace-nowrap ${map[2]}`}>{map[0]}{big ? ` ${map[1]}` : ''}</span>;
+        }
+
         // 🆕 V15.16: ↺ Default / 💾 Save as Default / ↺ Original for every editable prompt.
         // "Default" = your saved default if you have one, otherwise the original prompt.
         function PromptActions({ storageKey, factory, value, setValue }) {
@@ -274,6 +289,117 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
                 return () => window.removeEventListener('groq-usage', onUsage);
             }, []);
             const MEMORY_COLUMNS = 'rec_stability, rec_due, prod_stability, prod_due, lapses, spontaneous_count, talk_count';
+            // 🆕 V16.7: data verification
+            const VERIFY_SQL = `-- English Booster V16.7 — data verification (run once in Supabase → SQL Editor)
+ALTER TABLE vocabulary_v4
+  ADD COLUMN IF NOT EXISTS verify_status text,
+  ADD COLUMN IF NOT EXISTS verify_notes text,
+  ADD COLUMN IF NOT EXISTS verified_at timestamptz;`;
+            const [verifyReady, setVerifyReady] = useState(false);
+            const [verifyPanel, setVerifyPanel] = useState(null); // guided ✨ panel state
+            const verifyAcceptedRef = useRef(false);
+            const verifyQueueRef = useRef([]);
+            const verifyBusyRef = useRef(false);
+            useEffect(() => {
+                if (!supabase) return;
+                supabase.from('vocabulary_v4').select('id, verify_status').limit(1).then(({ error }) => setVerifyReady(!error));
+            }, [supabase]);
+
+            // AI call for word data: Groq first (generous quota), Gemini if Groq fails
+            async function aiAsk(prompt, json = true) {
+                const system = 'You are an expert British English lexicographer. Be precise. Reply ONLY with valid JSON when asked for JSON.';
+                if (groqApiKey.trim()) {
+                    try {
+                        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${groqApiKey.trim()}` },
+                            body: JSON.stringify({ model: GROQ_MODEL_LARGE, temperature: 0.2, max_tokens: 1500, reasoning_effort: GROQ_REASONING_EFFORT,
+                                ...(json ? { response_format: { type: 'json_object' } } : {}),
+                                messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] })
+                        });
+                        if (res.ok) {
+                            const text = stripReasoningBlocks((await res.json()).choices?.[0]?.message?.content || '').trim();
+                            if (text) return json ? parseLooseJson(text) : text;
+                        }
+                    } catch (e) { console.warn('[aiAsk] Groq failed', e); }
+                }
+                if (geminiApiKey.trim() && !readGeminiQuota().exhausted) {
+                    const text = await callGemini(geminiApiKey.trim(), system, prompt, 'Word data', { json, maxOutputTokens: 1200, temperature: 0.2, timeoutMs: 25000 });
+                    return json ? parseLooseJson(text) : text;
+                }
+                throw new Error('No AI available (check the Groq / Gemini keys)');
+            }
+
+            // background check: one word at a time, a little apart, never blocking an exercise
+            function queueVerify(list) {
+                if (!verifyReady) return;
+                for (const w of list || []) {
+                    if (!w || !w.id || w.verify_status === 'user' || w.verify_status === 'auto' || w.verify_status === 'review') continue;
+                    if (!verifyQueueRef.current.some(x => x.id === w.id)) verifyQueueRef.current.push(w);
+                }
+                runVerifyQueue();
+            }
+            async function runVerifyQueue() {
+                if (verifyBusyRef.current) return;
+                verifyBusyRef.current = true;
+                while (verifyQueueRef.current.length) {
+                    const w0 = verifyQueueRef.current.shift();
+                    try {
+                        const { data: w } = await supabase.from('vocabulary_v4').select('id, vocabulary, synonyms, context, family, usage_level, verify_status').eq('id', w0.id).single();
+                        if (!w || w.verify_status || !(w.synonyms || w.context)) continue; // incomplete words are handled by ✨
+                        const r = await verifyStoredWord(w, aiAsk);
+                        const patch = { verify_status: r.status, verify_notes: r.issues.length ? JSON.stringify(r.issues) : null, verified_at: new Date().toISOString() };
+                        if (r.usageFix) patch.usage_level = r.usageFix;
+                        await supabase.from('vocabulary_v4').update(patch).eq('id', w.id);
+                        setWords(prev => prev.map(x => x.id === w.id ? { ...x, ...patch } : x));
+                        console.log(`[Verify] "${w.vocabulary}" → ${r.status}`, r.issues);
+                    } catch (e) { console.warn('[Verify] skipped', w0.vocabulary, e.message); }
+                    await new Promise(r => setTimeout(r, 1500));
+                }
+                verifyBusyRef.current = false;
+            }
+
+            // ✨ guided panel
+            async function openVerifyPanel(term, existing) {
+                const t = String(term || '').trim();
+                if (!t) { alert('Please enter a word first!'); return; }
+                setVerifyPanel({ term: t, existing, step: 'loading' });
+                const senses = await lookupMeanings(t);
+                if (senses.length > 1) {
+                    // preselect the meaning the current example uses (if any)
+                    let pre = 0;
+                    if (existing && existing.context) {
+                        try { const pick = await aiAsk(pickSensePrompt(t, senses, existing), true); pre = Math.max(0, (Number(pick && pick.sense) || 1) - 1); } catch (e) {}
+                    }
+                    setVerifyPanel({ term: t, existing, step: 'choose', senses, choice: Math.min(pre, senses.length - 1) });
+                } else {
+                    runVerifyPanel(t, existing, senses.length ? 0 : null);
+                }
+            }
+            async function runVerifyPanel(t, existing, senseIndex) {
+                setVerifyPanel(p => ({ ...(p || {}), term: t, existing, step: 'working' }));
+                try {
+                    const r = await enrichWord(t, existing || {}, aiAsk, { senseIndex });
+                    setVerifyPanel(p => ({ ...p, step: 'result', result: r, edit: { ...r.data } }));
+                } catch (e) {
+                    setVerifyPanel(p => ({ ...p, step: 'error', error: e.message }));
+                }
+            }
+            function acceptVerifyPanel() {
+                const ed = verifyPanel && verifyPanel.edit;
+                if (!ed) return;
+                const set = (name, v) => { const el = document.querySelector(`[name="${name}"]`); if (el) el.value = v || ''; };
+                set('synonyms', ed.synonyms); set('context', ed.context); set('family', ed.family);
+                if (ed.usage_level) setModalUsageLevel(ed.usage_level);
+                verifyAcceptedRef.current = true;
+                setVerifyPanel(null);
+            }
+            function openWordWithVerify(w) {
+                setEditingWord(w); setOriginalEditData({ ...w }); setShowAddModal(true); setSpellCheckResult(null); setUsageInfo(null);
+                setMagicFillModel(null); setMagicFillSnapshot(null); setModalUsageLevel(normaliseUsageLevel(w.usage_level) || '');
+                verifyAcceptedRef.current = false;
+                openVerifyPanel(w.vocabulary, w);
+            }
             // 🆕 V16.3: Today — guided daily session
             const [showToday, setShowToday] = useState(false);
             const [today, setToday] = useState(null);
@@ -287,24 +413,33 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             }
             async function loadToday({ rebuild = false } = {}) {
                 if (!supabase || memoryState !== 'ready') return;
-                const [{ data }, { data: fresh }] = await Promise.all([
-                    supabase.from('vocabulary_v4')
-                        .select(`id, vocabulary, context, difficulty, favourite, last_practiced_date, ${MEMORY_COLUMNS}`)
-                        .is('deleted_at', null)
-                        .or('rec_stability.not.is.null,prod_stability.not.is.null').limit(5000),
-                    supabase.from('vocabulary_v4')
-                        .select('id, vocabulary, favourite')
-                        .is('deleted_at', null).in('favourite', [1, 2])
-                        .is('rec_stability', null).is('prod_stability', null)
-                        .order('favourite', { ascending: false }).limit(60)
-                ]);
+                const { data } = await supabase.from('vocabulary_v4')
+                    .select(`id, vocabulary, context, difficulty, favourite, last_practiced_date, ${MEMORY_COLUMNS}`)
+                    .is('deleted_at', null)
+                    .or('rec_stability.not.is.null,prod_stability.not.is.null').limit(5000);
+                // 🆕 V16.6: new words in this order — ⭐⭐ favourites, ⭐ favourites, then the rest by
+                // frequency (very common → common → uncommon → rare → unknown). Random within each group.
+                const fresh = [];
+                const groups = [
+                    q => q.eq('favourite', 2),
+                    q => q.eq('favourite', 1),
+                    ...['very common', 'common', 'uncommon', 'rare'].map(u => q => q.not('favourite', 'in', '(1,2)').eq('usage_level', u)),
+                    q => q.not('favourite', 'in', '(1,2)').is('usage_level', null)
+                ];
+                for (const g of groups) {
+                    if (fresh.length >= Math.max(newPerDay, 1) * 3) break;
+                    const { data: part } = await g(supabase.from('vocabulary_v4').select('id, vocabulary, favourite')
+                        .is('deleted_at', null).is('rec_stability', null).is('prod_stability', null)).limit(200);
+                    const shuffled = (part || []).map(w => ({ w, r: Math.random() })).sort((a, b) => a.r - b.r).map(x => x.w);
+                    fresh.push(...shuffled);
+                }
                 const words = data || [];
                 const day = localDay();
                 // the plan is fixed for the whole day, so it doesn't change while you work through it
                 let plan = null;
                 try { plan = JSON.parse(localStorage.getItem('daily_plan') || 'null'); } catch (e) {}
                 if (rebuild || !plan || plan.day !== day || plan.minutes !== dailyMinutes || plan.newPerDay !== newPerDay) {
-                    const candidates = (fresh || []).map(w => ({ w, r: (w.favourite === 2 ? 1 : 0) + Math.random() })).sort((a, b) => b.r - a.r).map(x => x.w);
+                    const candidates = fresh; // already in priority order
                     plan = { ...buildDailyPlan(words, candidates, { minutes: dailyMinutes, newPerDay }), newPerDay };
                     localStorage.setItem('daily_plan', JSON.stringify(plan));
                 }
@@ -323,8 +458,16 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
                 const levels = { Active: 0, Emerging: 0, Passive: 0 };
                 words.forEach(w => { if (levels[w.difficulty] != null) levels[w.difficulty]++; });
                 const names = Object.fromEntries(words.concat(fresh || []).map(w => [w.id, w.vocabulary]));
+                // 🆕 V16.7: words in today's plan whose data is incomplete or flagged ⚠
+                let toReview = [];
+                const planIds = [...new Set(plan.steps.flatMap(st => st.ids))];
+                if (planIds.length) {
+                    const { data: pw } = await supabase.from('vocabulary_v4').select('*').in('id', planIds);
+                    toReview = (pw || []).filter(w => (verifyReady && w.verify_status === 'review') || !w.synonyms || !w.context || !w.family);
+                    queueVerify(pw || []);
+                }
                 setToday({
-                    plan, status, names,
+                    plan, status, names, toReview,
                     forecast: dueForecast(words, 7),
                     streak,
                     week: words.filter(w => w.last_practiced_date && Date.now() - new Date(w.last_practiced_date).getTime() < 7 * 86400000).length,
@@ -1876,13 +2019,14 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                 if (memoryState !== 'ready' || !supabase || !word || !word.id) return null;
                 try {
                     const { data } = await supabase.from('vocabulary_v4')
-                        .select(`id, difficulty, last_practiced_date, ${MEMORY_COLUMNS}`).eq('id', word.id).single();
+                        .select(`id, difficulty, last_practiced_date, ${MEMORY_COLUMNS}${verifyReady ? ', verify_status' : ''}`).eq('id', word.id).single();
                     const current = data || word;
                     const patch = { ...applyEvidence(current, kind, success), ...(extra ? extra(current) : {}) };
                     const { error } = await supabase.from('vocabulary_v4').update(patch).eq('id', word.id);
                     if (error) { console.warn('[Memory] update failed', error); return null; }
                     setWords(prev => prev.map(w => w.id === word.id ? { ...w, ...patch } : w));
                     markPracticeDay(); // 🆕 V16.2
+                    queueVerify([{ ...current, ...patch }]); // 🆕 V16.7: check its data in the background
                     return patch;
                 } catch (e) {
                     console.warn('[Memory] evidence not saved', e);
@@ -3871,6 +4015,7 @@ Return ONLY valid JSON, no explanation.` }],
 
             // 🆕 V16.3: start any exercise with a given list of words (Statistics, Today)
             async function launchExerciseWithWords(exercise, sortedWords) {
+                queueVerify(sortedWords); // 🆕 V16.7
                 if (exercise === 'talk') { openTalkPreset(sortedWords); return; }
                 switch(exercise) {
                     case 'flashcard':
@@ -6084,60 +6229,21 @@ Output raw JSON only. No markdown fences, no commentary, no explanation before o
                 const tag = `[Batch fill] "${record.vocabulary}"`;
                 console.log(`${tag} → requesting. Missing:`, Object.keys(missing).filter(k => missing[k]).join(', '));
 
-                // ── 1. API call, with backoff on transient 5xx / timeouts ──────────────────────
-                let raw;
-                let retries = 0;
-                const prompt = buildMagicFillPrompt(record.vocabulary, record.family || '');
-
-                for (let attempt = 0; ; attempt++) {
-                    try {
-                        raw = model === 'groq'
-                            ? await callGroqForBatch(prompt)
-                            : await callGemini(geminiApiKey.trim(), MAGIC_FILL_SYSTEM, prompt, 'Batch fill');
-                        console.log(`${tag} raw ${model} response:`, raw);
-                        break;
-                    } catch (e) {
-                        // Gemini 429 means the daily quota is gone — stop the batch, never retry.
-                        // Groq 429 is short-term rate limiting and falls through to the retry path.
-                        if (model === 'gemini' && (e.quotaExhausted || e.status === 429)) {
-                            return { outcome: 'quota', reason: 'quota exhausted' };
-                        }
-
-                        const canRetry = e.retriable && attempt < BATCH_RETRY_DELAYS.length && !batchStopRef.current;
-                        if (canRetry) {
-                            const wait = BATCH_RETRY_DELAYS[attempt];
-                            retries++;
-                            const why = e.timedOut ? 'timed out' : `HTTP ${e.status}`;
-                            console.warn(`${tag} ⏳ ${why} — retry ${retries}/${BATCH_RETRY_DELAYS.length} in ${wait / 1000}s`);
-                            setBatchProgress(p => p ? { ...p, status: `${why}, retrying in ${wait / 1000}s (${retries}/${BATCH_RETRY_DELAYS.length})` } : p);
-                            await new Promise(r => setTimeout(r, wait));
-                            setBatchProgress(p => p ? { ...p, status: '' } : p);
-                            continue;
-                        }
-
-                        console.error(`${tag} ✗ API call failed after ${retries} retr${retries === 1 ? 'y' : 'ies'}:`, e.message, e);
-                        // Google capacity problems are reported separately from genuine errors
-                        if (e.retriable) {
-                            return {
-                                outcome: 'unavailable', retries,
-                                reason: `temporarily unavailable (retried ${retries}×)`,
-                                detail: e.timedOut ? 'request timed out' : `HTTP ${e.status}`
-                            };
-                        }
-                        return { outcome: 'failed', reason: 'API error', detail: e.message };
-                    }
-                }
-
-                // ── 2. Parse ───────────────────────────────────────────────────────────────────
-                let result;
+                // ── 1+2. 🆕 V16.7: same process as the ✨ panel — dictionary meaning, AI fill, AI check ──
+                let result, enriched;
+                const ask = async (p, json) => {
+                    if (model === 'groq') return parseLooseJson(await callGroqForBatch(p));
+                    return parseLooseJson(await callGemini(geminiApiKey.trim(), MAGIC_FILL_SYSTEM, p, 'Batch fill'));
+                };
                 try {
-                    result = parseLooseJson(raw);
-                    console.log(`${tag} parsed result:`, result);
+                    enriched = await enrichWord(record.vocabulary, record, ask);
+                    result = { ...enriched.data, usage: enriched.data.usage_level };
+                    console.log(`${tag} enriched (meaning: ${enriched.sense ? enriched.sense.definition : 'none'}, status: ${enriched.status})`, result, enriched.check);
                 } catch (e) {
-                    console.error(`${tag} ✗ could not parse response as JSON:`, e.message, '| raw was:', raw);
-                    return { outcome: 'failed', reason: 'unparseable response', detail: e.message };
+                    if (model === 'gemini' && (e.quotaExhausted || e.status === 429)) return { outcome: 'quota', reason: 'quota exhausted' };
+                    console.error(`${tag} ✗ enrich failed:`, e.message);
+                    return { outcome: e.retriable ? 'unavailable' : 'failed', reason: 'API error', detail: e.message };
                 }
-
                 // ── 3. Context guard — drops ONLY the context, never the whole record ──────────
                 let contextRejected = false;
                 if (result.context) {
@@ -6181,6 +6287,17 @@ Output raw JSON only. No markdown fences, no commentary, no explanation before o
                 // 🆕 V14.92: capture the usage classification that came back in the same response
                 const usageLevel = normaliseUsageLevel(result.usage);
                 if (usageLevel) update.usage_level = usageLevel;
+                // 🆕 V16.7: verification status — only when every field now comes from this checked fill
+                if (verifyReady && enriched) {
+                    const allNew = ['synonyms', 'context', 'family'].every(k => update[k] || !record[k]);
+                    if (allNew) {
+                        update.verify_status = enriched.status;
+                        update.verify_notes = enriched.check.issues.length ? JSON.stringify(enriched.check.issues) : null;
+                        update.verified_at = new Date().toISOString();
+                    } else {
+                        update.verify_status = null; // mixed old + new data: the background check will look at it
+                    }
+                }
                 update.previous_version = JSON.stringify({
                     vocabulary: record.vocabulary, synonyms: record.synonyms,
                     context: record.context, family: record.family, favourite: record.favourite
@@ -7169,6 +7286,12 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     provenanceReason = '(nothing changed, kept as-is)';
                 }
                 console.log('[Save] ai_source →', wordData.ai_source, provenanceReason);
+                // 🆕 V16.7: accepted in the ✨ panel → verified by you; edited by hand → checked again later
+                if (verifyReady) {
+                    if (verifyAcceptedRef.current) { wordData.verify_status = 'user'; wordData.verify_notes = null; wordData.verified_at = new Date().toISOString(); }
+                    else if (somethingChanged) { wordData.verify_status = null; wordData.verify_notes = null; }
+                    verifyAcceptedRef.current = false;
+                }
 
                 if (editingWord) {
                     
@@ -7417,7 +7540,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v16.5</span>
+                                        English Booster <span className="version-text">v16.7</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -7635,7 +7758,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     {words.map(w => (
                                         <tr key={w.id} className="hover:bg-indigo-500/[0.03] transition-colors">
                                             <td className="p-5 pl-8 text-center"><button onClick={() => toggleFavourite(w.id, w.favourite || 0)} className="tooltip" data-tip="Toggle favourite"><i className={`fa-star ${w.favourite === 0 ? 'far star-off' : w.favourite === 1 ? 'fas fa-star-half-alt star-half' : 'fas star-on'} text-xl`}></i></button></td>
-                                            <td className="p-5"><div className="flex flex-wrap items-center gap-1"><span className="text-[10px] font-black px-2 py-1 rounded border border-indigo-500/20 text-indigo-300 uppercase">{w.difficulty || '—'}</span><MemoryChip w={w} /></div></td>
+                                            <td className="p-5"><div className="flex flex-wrap items-center gap-1"><span className="text-[10px] font-black px-2 py-1 rounded border border-indigo-500/20 text-indigo-300 uppercase">{w.difficulty || '—'}</span><MemoryChip w={w} /><VerifyBadge w={w} /></div></td>
                                             <td 
                                                 className="p-5 font-black text-slate-100 text-lg cursor-pointer hover:text-indigo-400 transition-colors" 
                                                 onClick={() => speakText(w.vocabulary, 1.0)}
@@ -7656,7 +7779,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         const hasAllData = w.family && w.synonyms && w.context;
                                                         return (
                                                             <button 
-                                                                onClick={() => hasAllData ? handleImproveWord(w.vocabulary, w.id) : handleMagicFill(w.vocabulary, null, w.id)} 
+                                                                onClick={() => openWordWithVerify(w)} 
                                                                 disabled={magicLoading}
                                                                 className={`${hasAllData ? 'improve-btn' : 'magic-btn'} p-1 rounded-lg tooltip`}
                                                                 data-tip={hasAllData ? "Improve with AI" : "Auto-fill with AI"}
@@ -7684,7 +7807,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         <i className={`fas ${findingSimilar === w.id ? 'fa-spinner fa-spin' : 'fa-link'} text-xl`}></i>
                                                     </button>
                                                     {/* Edit button */}
-                                                    <button onClick={() => { setEditingWord(w); setOriginalEditData({...w}); setShowAddModal(true); setSpellCheckResult(null); setUsageInfo(null); setMagicFillModel(null); setMagicFillSnapshot(null); setModalUsageLevel(normaliseUsageLevel(w.usage_level) || ''); /* 🆕 V15.01 */ }} className="text-slate-500 hover:text-white tooltip p-1" data-tip="Edit word"><i className="fas fa-edit text-xl"></i></button>
+                                                    <button onClick={() => { verifyAcceptedRef.current = false; setEditingWord(w); setOriginalEditData({...w}); setShowAddModal(true); setSpellCheckResult(null); setUsageInfo(null); setMagicFillModel(null); setMagicFillSnapshot(null); setModalUsageLevel(normaliseUsageLevel(w.usage_level) || ''); /* 🆕 V15.01 */ }} className="text-slate-500 hover:text-white tooltip p-1" data-tip="Edit word"><i className="fas fa-edit text-xl"></i></button>
                                                     {/* Delete button */}
                                                     <button onClick={async () => {
                                                         if(confirm('Move to recycle bin?')) {
@@ -7717,6 +7840,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     {w.difficulty || '—'}
                                                 </span>
                                                 <MemoryChip w={w} />
+                                                <VerifyBadge w={w} />
                                             </div>
                                             <span className="text-[10px] font-black px-3 py-1 rounded border bg-slate-800 text-slate-400 uppercase">
                                                 {w.family || '—'}
@@ -7757,7 +7881,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 const hasAllData = w.family && w.synonyms && w.context;
                                                 return (
                                                     <button 
-                                                        onClick={() => hasAllData ? handleImproveWord(w.vocabulary, w.id) : handleMagicFill(w.vocabulary, null, w.id)} 
+                                                        onClick={() => openWordWithVerify(w)} 
                                                         disabled={magicLoading}
                                                         className={`${hasAllData ? 'improve-btn' : 'magic-btn'} p-2 rounded-xl flex-1 text-xl`}
                                                     >
@@ -7925,6 +8049,13 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         )}
                                         {memoryState === 'ready' && <p className="text-xs text-green-400 mt-2">✓ Active — every exercise updates your memory and levels.{memoryMigrated ? ` ${memoryMigrated} words moved from the old levels.` : ''}</p>}
                                         {memoryState === 'checking' && <p className="text-xs text-slate-400 mt-2">Checking…</p>}
+                                        {memoryState === 'ready' && !verifyReady && (
+                                            <div className="mt-3 space-y-2">
+                                                <p className="text-xs text-orange-300">🔍 Data verification is not set up yet. Run this once in Supabase → SQL Editor, then reload.</p>
+                                                <pre className="text-[10px] p-3 rounded-xl bg-slate-900 text-slate-300 overflow-x-auto whitespace-pre-wrap">{VERIFY_SQL}</pre>
+                                                <button type="button" onClick={() => { navigator.clipboard && navigator.clipboard.writeText(VERIFY_SQL); }} className="px-3 py-1.5 text-xs font-bold rounded-lg bg-teal-700 text-white">📋 Copy SQL</button>
+                                            </div>
+                                        )}
                                         {memoryState === 'missing' && (
                                             <div className="mt-2 space-y-2">
                                                 <p className="text-xs text-orange-300">Not set up yet. Run this once in Supabase → SQL Editor, then reload the app. It only adds columns: nothing existing is deleted.</p>
@@ -8256,7 +8387,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                         <div className="fixed inset-0 bg-black/95 z-[200] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
                             <div className="glass-card rounded-3xl sm:rounded-[2.5rem] w-full max-w-2xl flex flex-col overflow-hidden" style={{maxHeight: '94dvh'}}>
                                 <div className="flex flex-wrap justify-between items-center gap-3 px-5 sm:px-8 pt-6 sm:pt-8 pb-4 sm:pb-5 shrink-0 border-b border-white/5">
-                                    <h2 className="text-xl sm:text-2xl font-black italic main-gradient uppercase tracking-widest whitespace-nowrap">{editingWord ? 'Edit Word' : 'New Word'}</h2>
+                                    <div className="flex items-center gap-2"><h2 className="text-xl sm:text-2xl font-black italic main-gradient uppercase tracking-widest whitespace-nowrap">{editingWord ? 'Edit Word' : 'New Word'}</h2>{editingWord && <VerifyBadge w={editingWord} big />}</div>
                                     <div className="flex flex-wrap items-center gap-2">
                                         {/* 🆕 V11.56: Dictionary button updated to use modal */}
                                         <button
@@ -8347,29 +8478,12 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             />
                                             <button 
                                                 type="button" 
-                                                onClick={async () => {
+                                                onClick={() => {
+                                                    // 🆕 V16.7: ✨ opens the guided panel (dictionary + AI + check)
                                                     const vocabValue = document.getElementById('modalVocabInput').value;
-                                                    if (!vocabValue) {
-                                                        alert('Please enter a word first!');
-                                                        return;
-                                                    }
-                                                    const hasSynonyms = editingWord?.synonyms && editingWord.synonyms.trim();
-                                                    const hasContext = editingWord?.context && editingWord.context.trim();
-                                                    const hasFamily = editingWord?.family && editingWord.family.trim();
-                                                    
-                                                    if (editingWord && hasSynonyms && hasContext && hasFamily) {
-                                                        // 🆕 V11.2: Close edit modal and open improve modal directly
-                                                        setShowAddModal(false);
-                                                        await handleImproveWord(vocabValue, editingWord.id);
-                                                    } else {
-                                                        handleMagicFill(vocabValue, {
-                                                            synonyms: document.querySelector('[name="synonyms"]'),
-                                                            context: document.querySelector('[name="context"]'),
-                                                            family: document.querySelector('[name="family"]')
-                                                            // 🆕 V15.01: usage no longer passed as a DOM node — it goes through state
-                                                        });
-                                                    }
-                                                }} 
+                                                    const val = n => (document.querySelector(`[name="${n}"]`) || {}).value || '';
+                                                    openVerifyPanel(vocabValue, { synonyms: val('synonyms'), context: val('context'), family: val('family') });
+                                                }}
                                                 disabled={magicLoading}
                                                 className={`absolute right-14 top-2 p-2 rounded-lg tooltip ${(editingWord?.synonyms && editingWord?.context && editingWord?.family) ? 'improve-btn' : 'magic-btn'}`}
                                                 data-tip={(editingWord?.synonyms && editingWord?.context && editingWord?.family) ? "Improve with AI" : "Auto-fill with AI"}
@@ -12942,6 +13056,78 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             </div>
                         </div>
                     )}
+                    {/* 🆕 V16.7: ✨ guided fill / verify panel */}
+                    {verifyPanel && (
+                        <div className="fixed inset-0 bg-black/90 flex items-center justify-center p-2 sm:p-4" style={{zIndex: 400}}>
+                            <div className="glass-card p-5 sm:p-7 rounded-3xl w-full max-w-xl overflow-y-auto custom-scroll space-y-4 text-sm" style={{maxHeight: '94dvh'}}>
+                                <div className="flex justify-between items-center">
+                                    <h2 className="text-lg sm:text-xl font-black main-gradient uppercase italic">✨ {verifyPanel.term}</h2>
+                                    <button onClick={() => setVerifyPanel(null)} className="text-slate-400 hover:text-white text-3xl">&times;</button>
+                                </div>
+                                {verifyPanel.step === 'loading' && <div className="py-8 text-center text-slate-400 animate-pulse">📖 Looking it up in the dictionary…</div>}
+                                {verifyPanel.step === 'working' && <div className="py-8 text-center text-slate-400 animate-pulse">✍️ Writing and checking the card…</div>}
+                                {verifyPanel.step === 'error' && <div className="p-3 rounded-xl bg-red-900/30 border border-red-500/40 text-red-200">⚠️ {verifyPanel.error}</div>}
+                                {verifyPanel.step === 'choose' && (
+                                    <>
+                                        <div className="text-[11px] uppercase font-black text-slate-400 tracking-widest">Which meaning do you want to learn?</div>
+                                        <div className="space-y-2">
+                                            {verifyPanel.senses.map((sn, i) => (
+                                                <button key={i} onClick={() => setVerifyPanel(p => ({ ...p, choice: i }))}
+                                                    className={`w-full text-left p-3 rounded-xl border ${verifyPanel.choice === i ? 'border-teal-400 bg-teal-900/30' : 'border-white/10 bg-slate-800/40 hover:border-white/30'}`}>
+                                                    <div className="text-slate-100">{verifyPanel.choice === i ? '◉' : '○'} {sn.definition}</div>
+                                                    <div className="text-[10px] text-slate-500 mt-1">{sn.pos}{sn.synonyms.length ? ` · dictionary synonyms: ${sn.synonyms.slice(0, 5).join(', ')}` : ''}{i === verifyPanel.choice && verifyPanel.existing && verifyPanel.existing.context ? '' : ''}</div>
+                                                </button>
+                                            ))}
+                                        </div>
+                                        <p className="text-[10px] text-slate-500">Source: Wiktionary. {verifyPanel.existing && verifyPanel.existing.context ? 'Preselected: the meaning your current example uses.' : ''}</p>
+                                        <button onClick={() => runVerifyPanel(verifyPanel.term, verifyPanel.existing, verifyPanel.choice)} className="w-full py-3 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase">Next</button>
+                                    </>
+                                )}
+                                {verifyPanel.step === 'result' && (() => {
+                                    const r = verifyPanel.result, ed = verifyPanel.edit, ex = verifyPanel.existing || {};
+                                    const setEd = (k, v) => setVerifyPanel(p => ({ ...p, edit: { ...p.edit, [k]: v } }));
+                                    const bad = new Set((r.check.bad_synonyms || []).map(x => x.toLowerCase()));
+                                    const Row = ({ label, k, children }) => (
+                                        <div>
+                                            <div className="flex items-center justify-between"><span className="text-[10px] uppercase font-black text-slate-400 tracking-widest">{label}</span><span className="text-[10px] text-slate-500">{r.sources[k]}</span></div>
+                                            {children}
+                                            {ex[k] && ex[k] !== ed[k] && <div className="text-[10px] text-slate-500 mt-1">Current: {ex[k]} <button type="button" onClick={() => setEd(k, ex[k])} className="text-teal-300 hover:text-white ml-1">keep current</button></div>}
+                                        </div>
+                                    );
+                                    return (
+                                        <>
+                                            {r.sense && <div className="text-xs text-slate-400">Meaning: <span className="text-slate-200">{r.sense.definition}</span> <span className="text-slate-500">({r.sense.pos})</span></div>}
+                                            <Row label="Family" k="family">
+                                                <select value={ed.family || ''} onChange={e => setEd('family', e.target.value)} className="w-full mt-1 p-2 rounded-lg font-bold">{WORD_FAMILIES.map(f => <option key={f} value={f}>{f}</option>)}</select>
+                                            </Row>
+                                            <Row label="Synonyms" k="synonyms">
+                                                <input value={ed.synonyms || ''} onChange={e => setEd('synonyms', e.target.value)} className="w-full mt-1 p-2 rounded-lg" />
+                                                {bad.size > 0 && <div className="text-[10px] text-red-300 mt-1">Removed (another meaning): {[...bad].join(', ')}</div>}
+                                            </Row>
+                                            <Row label="Frequency" k="usage_level">
+                                                <select value={ed.usage_level || ''} onChange={e => setEd('usage_level', e.target.value)} className="w-full mt-1 p-2 rounded-lg font-bold">
+                                                    <option value="">—</option>{['very common', 'common', 'uncommon', 'rare'].map(u => <option key={u} value={u}>{u}</option>)}
+                                                </select>
+                                            </Row>
+                                            <Row label="Context" k="context">
+                                                <textarea value={ed.context || ''} onChange={e => setEd('context', e.target.value)} rows="3" className="w-full mt-1 p-2 rounded-lg" />
+                                            </Row>
+                                            <div className={`p-3 rounded-xl border text-xs ${r.check.ok ? 'border-green-500/40 bg-green-900/20 text-green-200' : 'border-orange-500/40 bg-orange-900/20 text-orange-200'}`}>
+                                                {r.check.ok ? '✓ Independent check: no problems found.' : <>⚠ The check found something:<ul className="list-disc pl-4 mt-1">{r.check.issues.map((i, k) => <li key={k}>{i.field}: {i.problem}{i.suggestion ? ` → ${i.suggestion}` : ''}</li>)}</ul></>}
+                                                {r.senseConfidence === 'low' && <div className="mt-1">The meaning was chosen with low confidence — please confirm it.</div>}
+                                            </div>
+                                            <div className="grid grid-cols-2 gap-2">
+                                                <button onClick={() => (r.senses.length > 1 ? setVerifyPanel(p => ({ ...p, step: 'choose', choice: r.senses.indexOf(r.sense) })) : runVerifyPanel(verifyPanel.term, ex, r.senses.length ? 0 : null))} className="py-3 rounded-2xl bg-slate-700 hover:bg-slate-600 text-white font-black uppercase text-xs">{r.senses.length > 1 ? '↩ Other meaning' : '↻ Try again'}</button>
+                                                <button onClick={acceptVerifyPanel} className="py-3 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-xs">✓ Accept</button>
+                                            </div>
+                                            <p className="text-[10px] text-slate-500 text-center">Accept fills the form; press Commit changes to save it as ✅ verified by you.</p>
+                                        </>
+                                    );
+                                })()}
+                            </div>
+                        </div>
+                    )}
+
                     {/* 🆕 V16.3: Today — guided session */}
                     {showToday && (
                         <div className="fixed inset-0 bg-black/90 z-[110] flex items-center justify-center p-2 sm:p-4" onClick={() => { todayRunRef.current = false; setShowToday(false); }}>
@@ -12974,6 +13160,17 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 ))}
                                             </div>
 
+                                            {today.toReview && today.toReview.length > 0 && (
+                                                <div className="p-3 rounded-xl bg-orange-900/20 border border-orange-500/40 text-orange-200 text-sm">
+                                                    <div className="font-black mb-1">⚠ {today.toReview.length} word{today.toReview.length > 1 ? 's' : ''} to check before practising</div>
+                                                    <div className="text-[11px] text-orange-200/80 mb-2">Missing data or something didn't match the dictionary. Tap a word to review it with ✨ — or just practise; nothing is changed without you.</div>
+                                                    <div className="flex flex-wrap gap-1.5">
+                                                        {today.toReview.map(w => (
+                                                            <button key={w.id} onClick={() => { setShowToday(false); openWordWithVerify(w); }} className="text-[11px] px-2 py-1 rounded-full bg-orange-500/20 border border-orange-400/40 hover:bg-orange-500/40">✨ {w.vocabulary}</button>
+                                                        ))}
+                                                    </div>
+                                                </div>
+                                            )}
                                             <div className="text-xs text-slate-400">
                                                 Today's session · about <b className="text-white">{today.plan.estimated} min</b> of your {today.plan.minutes}
                                                 {(today.plan.left.prod + today.plan.left.rec) > 0 && <> · {today.plan.left.prod + today.plan.left.rec} more words wait for tomorrow</>}
