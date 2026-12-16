@@ -79,7 +79,7 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
         }
 
         // 🆕 V15.19: big word banner — green and rising when right, red and sinking when wrong
-        function wordFx(text, good, sub = '') {
+        function wordFx(text, good, sub = '', duration = 3000) {
             if (typeof document === 'undefined' || !document.body.animate || !text) return;
             const el = document.createElement('div');
             el.innerHTML = `<div style="font-size:42px;font-weight:900;line-height:1.1">${good ? '✅' : '❌'} ${text.replace(/</g, '&lt;')}</div>${sub ? `<div style="font-size:20px;font-weight:800;margin-top:6px">${sub.replace(/</g, '&lt;')}</div>` : ''}`;
@@ -107,7 +107,7 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
                 { transform: 'translate(-50%, -50%) scale(1)', opacity: 1, offset: 0.7 },
                 { transform: 'translate(-50%, 120%) scale(0.85)', opacity: 0 }
             ];
-            el.animate(frames, { duration: 3000, easing: 'ease-in-out' }).onfinish = () => el.remove();
+            el.animate(frames, { duration, easing: 'ease-in-out' }).onfinish = () => el.remove();
         }
 
         // 🆕 V15.16: ↺ Default / 💾 Save as Default / ↺ Original for every editable prompt.
@@ -726,6 +726,7 @@ WRITTEN CHAT RULES:
                 try {
                     if (!found) {
                         card.guesses = [...card.guesses, answer];
+                        wordFx(answer.length > 28 ? answer.slice(0, 26) + '…' : answer, false, 'not quite — try again', 1800); // 🆕 V15.20
                         const msg = await tutorTextWithoutTarget(w, feedbackPrompt(w, answer));
                         if (myToken !== liveTextTokenRef.current) return;
                         card.messages = [...card.messages, { role: 'assistant', text: msg }];
@@ -7095,7 +7096,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.19</span>
+                                        English Booster <span className="version-text">v15.20</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -12253,11 +12254,11 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V15.05: Gemini Live conversation + evaluation */}
                     {showLiveModal && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-4 backdrop-blur-md">
-                            <div className="glass-card p-8 rounded-[2.5rem] w-full max-w-2xl flex flex-col gap-5" style={{maxHeight: '92vh'}}>
+                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
+                            <div className="glass-card p-4 sm:p-8 rounded-3xl sm:rounded-[2.5rem] w-full max-w-2xl flex flex-col gap-3 sm:gap-5 overflow-hidden" style={{maxHeight: '96dvh'}}>
                                 <div className="flex justify-between items-center">
                                     <div>
-                                        <h2 className="text-2xl font-black main-gradient uppercase italic">✨ Talk to me</h2>
+                                        <h2 className="text-xl sm:text-2xl font-black main-gradient uppercase italic">✨ Talk to me</h2>
                                         <div className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{liveMode === 'text' ? `Writing chat${liveEngine ? ' · ' + liveEngine : ''}` : 'Voice chat · Gemini Live'}</div>
                                     </div>
                                     <div className="flex items-center gap-3">
@@ -12276,7 +12277,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                                 {liveEval ? (
                                     /* ---------- summary ---------- */
-                                    <div className="flex flex-col gap-4" style={{minHeight: 0}}>
+                                    <div className="flex flex-col gap-3 sm:gap-4 flex-1" style={{minHeight: 0}}>
                                         {liveEval.loading ? (
                                             <div className="text-center py-8 text-yellow-300 font-bold animate-pulse">🔎 Checking the transcript...</div>
                                         ) : (
@@ -12289,7 +12290,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 {liveEval.error && (
                                                     <div className="p-3 rounded-xl text-xs bg-orange-900/30 border border-orange-500/40 text-orange-300">The AI judgement failed ({liveEval.error}). Words you said are marked as unverified and no change is proposed.</div>
                                                 )}
-                                                <div className="overflow-y-auto flex flex-col gap-2 custom-scroll pr-1" style={{maxHeight: '50vh'}}>
+                                                <div className="overflow-y-auto flex flex-col gap-2 custom-scroll pr-1 flex-1" style={{minHeight: 0}}>
                                                     {liveEval.rows.map((r, idx) => {
                                                         const badge = {
                                                             correct:    ['✅ Used correctly', 'text-green-300 border-green-500/40 bg-green-900/20'],
@@ -12397,7 +12398,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     </div>
                                 ) : (
                                     /* ---------- live conversation ---------- */
-                                    <div className="flex flex-col gap-4" style={{minHeight: 0}}>
+                                    <div className="flex flex-col gap-3 sm:gap-4 flex-1" style={{minHeight: 0}}>
                                         {liveMode === 'text' && liveWordsRef.current.length > 0 && (() => {
                                             const ok = liveCards.filter(c => c.result && c.result.type === 'correct').length;
                                             const ko = liveCards.filter(c => c.result && c.result.type !== 'correct').length;
@@ -12408,7 +12409,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         <span className="text-green-400">✅ {ok}</span> · <span className="text-red-400">❌ {ko}</span> · {liveWordsRef.current.length - ok - ko} left
                                                     </div>
                                                     {current && !current.result && current.hints.length > 0 && (
-                                                        <div className="flex flex-wrap justify-center gap-x-6 gap-y-1 font-mono text-xl font-black text-yellow-300 tracking-wider">
+                                                        <div className="flex flex-wrap justify-center gap-x-6 gap-y-1 font-mono text-base sm:text-xl font-black text-yellow-300 tracking-wider">
                                                             {maskPattern(current.word.vocabulary, current.hints.length).map((b, i) => <span key={i}>{b}</span>)}
                                                         </div>
                                                     )}
@@ -12436,7 +12437,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                              liveStatus === 'loading'      ? '⏳ Loading words...' :
                                              '⏳ Connecting to Gemini...'}
                                         </div>}
-                                        <div ref={liveScrollRef} className="overflow-y-auto flex flex-col gap-2 custom-scroll" style={{maxHeight: '48vh'}}>
+                                        <div ref={liveScrollRef} className="overflow-y-auto flex flex-col gap-2 custom-scroll flex-1" style={{minHeight: 0}}>
                                             {liveMode === 'text' ? (() => {
                                                 const current = liveCards[liveCards.length - 1];
                                                 const icon = r => r.type === 'correct' ? '✅' : '❌';
@@ -12488,7 +12489,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             <form className="flex gap-2" onSubmit={e => { e.preventDefault(); if (liveInput.trim() && liveStatus === 'text') submitTextAnswer(liveInput.trim()); }}>
                                                 <input value={liveInput} onChange={e => setLiveInput(e.target.value)} autoFocus
                                                     placeholder={liveStatus === 'text_busy' ? 'Tutor is writing...' : 'Write your answer...'}
-                                                    className="flex-1 p-3 rounded-xl text-sm" />
+                                                    className="flex-1 min-w-0 p-3 rounded-xl text-sm" />
                                                 {(() => {
                                                     const current = liveCards[liveCards.length - 1];
                                                     const used = current ? current.hints.length : 0;
@@ -12508,7 +12509,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     className={`px-3 rounded-xl font-black text-sm whitespace-nowrap ${livePaused ? 'bg-yellow-600 text-white' : 'bg-slate-800 text-slate-300 hover:text-white'}`}>{livePaused ? '▶ Resume' : '⏸ Pause'}</button>
                                                 <input value={liveInput} onChange={e => setLiveInput(e.target.value)}
                                                     placeholder="…or type your answer"
-                                                    className="flex-1 p-3 rounded-xl text-sm" />
+                                                    className="flex-1 min-w-0 p-3 rounded-xl text-sm" />
                                                 <button type="submit" className="px-4 bg-teal-600 text-white font-black rounded-xl">Send</button>
                                             </form>
                                         )}
@@ -12518,16 +12519,16 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     type="button"
                                                     onClick={revealTextWord}
                                                     disabled={liveStatus !== 'text' || !liveCards.length || !!liveCards[liveCards.length - 1].result}
-                                                    className="flex-1 py-3 bg-slate-700 hover:bg-slate-600 text-white font-black rounded-2xl uppercase tracking-wide transition-all disabled:opacity-40"
+                                                    className="flex-1 py-3 bg-slate-700 hover:bg-slate-600 text-white font-black rounded-2xl uppercase text-sm sm:text-base tracking-wide transition-all disabled:opacity-40"
                                                 >
                                                     🏳️ Give up
                                                 </button>
                                             )}
                                             <button
                                                 onClick={() => stopLiveSession()}
-                                                className="flex-1 py-3 bg-red-600 hover:bg-red-500 text-white font-black rounded-2xl uppercase tracking-wide transition-all"
+                                                className="flex-1 py-3 bg-red-600 hover:bg-red-500 text-white font-black rounded-2xl uppercase text-sm sm:text-base tracking-wide transition-all"
                                             >
-                                                ⏹ Stop & see summary
+                                                ⏹ <span className="sm:hidden">Summary</span><span className="hidden sm:inline">Stop & see summary</span>
                                             </button>
                                         </div>
                                     </div>
