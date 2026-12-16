@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V15.05
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
-import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE } from './memory.js' // 🆕 V16.0
+import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE, buildDailyPlan, dueForecast, localDay } from './memory.js' // 🆕 V16.0
 import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty, findUnderstandingPairs, buildUnderstoodPrompt, verifyUnderstood, highlightSegments } from './vocabEvaluation.js' // 🆕 V15.05
 
         const FAMILIES = ["Noun", "Adjective", "Adverb", "Verb", "Phrasal Verb", "Preposition", "Idiom", "Chunk"];
@@ -260,6 +260,7 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             const [liveError, setLiveError] = useState('');
             const [liveEval, setLiveEval] = useState(null); // null | { loading, error, rows: [...] }
             const liveSessionRef = useRef(null);
+            const livePresetRef = useRef(null); // 🆕 V16.3: words chosen by Today or Statistics
             const [voiceTestBusy, setVoiceTestBusy] = useState(false); // 🆕 V15.13
             const [livePaused, setLivePaused] = useState(false); // 🆕 V15.16
             // 🆕 V16.0: memory system — 'checking' | 'missing' (SQL not run yet) | 'ready'
@@ -273,43 +274,83 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
                 return () => window.removeEventListener('groq-usage', onUsage);
             }, []);
             const MEMORY_COLUMNS = 'rec_stability, rec_due, prod_stability, prod_due, lapses, spontaneous_count, talk_count';
-            // 🆕 V16.2: Today
+            // 🆕 V16.3: Today — guided daily session
             const [showToday, setShowToday] = useState(false);
-            const [today, setToday] = useState(null); // { dueProd, dueRec, due: [...], forecast: [7], streak, week, automatic }
+            const [today, setToday] = useState(null);
+            const [dailyMinutes, setDailyMinutes] = useState(Number(localStorage.getItem('daily_minutes')) || 20);
+            const [newPerDay, setNewPerDay] = useState(localStorage.getItem('new_words_per_day') != null ? Number(localStorage.getItem('new_words_per_day')) : 5);
             function readPracticeDays() { try { return JSON.parse(localStorage.getItem('practice_days') || '[]'); } catch (e) { return []; } }
             function markPracticeDay() {
-                const d = new Date().toLocaleDateString('en-CA');
+                const d = localDay();
                 const days = readPracticeDays();
                 if (!days.includes(d)) { days.push(d); localStorage.setItem('practice_days', JSON.stringify(days.slice(-400))); }
             }
-            async function loadToday() {
+            async function loadToday({ rebuild = false } = {}) {
                 if (!supabase || memoryState !== 'ready') return;
-                const { data } = await supabase.from('vocabulary_v4')
-                    .select(`id, vocabulary, difficulty, favourite, last_practiced_date, ${MEMORY_COLUMNS}`)
-                    .is('deleted_at', null)
-                    .or('rec_stability.not.is.null,prod_stability.not.is.null').limit(5000);
+                const [{ data }, { data: fresh }] = await Promise.all([
+                    supabase.from('vocabulary_v4')
+                        .select(`id, vocabulary, context, difficulty, favourite, last_practiced_date, ${MEMORY_COLUMNS}`)
+                        .is('deleted_at', null)
+                        .or('rec_stability.not.is.null,prod_stability.not.is.null').limit(5000),
+                    supabase.from('vocabulary_v4')
+                        .select('id, vocabulary, favourite')
+                        .is('deleted_at', null).in('favourite', [1, 2])
+                        .is('rec_stability', null).is('prod_stability', null)
+                        .order('favourite', { ascending: false }).limit(60)
+                ]);
                 const words = data || [];
-                const now = Date.now(), DAYMS = 86400000;
-                const dueProd = words.filter(w => w.prod_due && new Date(w.prod_due).getTime() <= now);
-                const dueRec = words.filter(w => w.rec_due && new Date(w.rec_due).getTime() <= now && !dueProd.includes(w));
-                const due = [...dueProd, ...dueRec].sort((a, b) => practicePriority(b) - practicePriority(a));
-                const forecast = Array.from({ length: 7 }, (_, i) => words.filter(w => {
-                    const d = nextReviewInDays(w, now);
-                    return d != null && d > i - (i === 0 ? 1e9 : 0) && d <= i + 1 && (i > 0 || true);
-                }).length);
-                // streak: consecutive days (ending today or yesterday) with practice
-                const days = new Set([...readPracticeDays(), ...words.filter(w => w.last_practiced_date).map(w => new Date(w.last_practiced_date).toLocaleDateString('en-CA'))]);
-                let streak = 0;
-                for (let i = days.has(new Date().toLocaleDateString('en-CA')) ? 0 : 1; i < 400; i++) {
-                    if (days.has(new Date(now - i * DAYMS).toLocaleDateString('en-CA'))) streak++; else break;
+                const day = localDay();
+                // the plan is fixed for the whole day, so it doesn't change while you work through it
+                let plan = null;
+                try { plan = JSON.parse(localStorage.getItem('daily_plan') || 'null'); } catch (e) {}
+                if (rebuild || !plan || plan.day !== day || plan.minutes !== dailyMinutes || plan.newPerDay !== newPerDay) {
+                    const candidates = (fresh || []).map(w => ({ w, r: (w.favourite === 2 ? 1 : 0) + Math.random() })).sort((a, b) => b.r - a.r).map(x => x.w);
+                    plan = { ...buildDailyPlan(words, candidates, { minutes: dailyMinutes, newPerDay }), newPerDay };
+                    localStorage.setItem('daily_plan', JSON.stringify(plan));
                 }
-                const week = words.filter(w => w.last_practiced_date && now - new Date(w.last_practiced_date).getTime() < 7 * DAYMS).length;
-                const automatic = words.filter(isAutomatic).length;
+                // a step is done when every word in it was practised today (any exercise counts)
+                const practisedToday = new Set(words.filter(w => w.last_practiced_date && localDay(new Date(w.last_practiced_date).getTime()) === day).map(w => w.id));
+                const talkDone = localStorage.getItem('talk_voice_done') === day;
+                const status = plan.steps.map(st => {
+                    const practised = st.ids.filter(id => practisedToday.has(id)).length;
+                    return { practised, total: st.ids.length, done: st.exercise === 'talk-voice' ? talkDone : practised >= st.ids.length };
+                });
+                const days = new Set([...readPracticeDays(), ...words.filter(w => w.last_practiced_date).map(w => localDay(new Date(w.last_practiced_date).getTime()))]);
+                let streak = 0;
+                for (let i = days.has(day) ? 0 : 1; i < 400; i++) {
+                    if (days.has(localDay(Date.now() - i * 86400000))) streak++; else break;
+                }
                 const levels = { Active: 0, Emerging: 0, Passive: 0 };
                 words.forEach(w => { if (levels[w.difficulty] != null) levels[w.difficulty]++; });
-                setToday({ dueProd: dueProd.length, dueRec: dueRec.length, due, forecast, streak, week, automatic, levels, total: words.length });
+                const names = Object.fromEntries(words.concat(fresh || []).map(w => [w.id, w.vocabulary]));
+                setToday({
+                    plan, status, names,
+                    forecast: dueForecast(words, 7),
+                    streak,
+                    week: words.filter(w => w.last_practiced_date && Date.now() - new Date(w.last_practiced_date).getTime() < 7 * 86400000).length,
+                    automatic: words.filter(isAutomatic).length,
+                    levels, total: words.length
+                });
             }
             useEffect(() => { if (memoryState === 'ready') loadToday(); }, [memoryState]);
+
+            // 🆕 V16.3: run one step of today's session with exactly its words
+            async function startTodayStep(step) {
+                const { data } = await supabase.from('vocabulary_v4').select('*').in('id', step.ids).is('deleted_at', null);
+                const list = data || [];
+                if (!list.length) return;
+                setShowToday(false);
+                if (step.exercise === 'talk-text') openTalkPreset(list, 'text');
+                else if (step.exercise === 'talk-voice') openTalkPreset(list, 'voice');
+                else await launchExerciseWithWords(step.exercise, list);
+            }
+            function openTalkPreset(list, mode) {
+                livePresetRef.current = list;
+                setLiveCounts(prev => ({ ...prev, preset: list.length }));
+                setLiveFilter('preset');
+                if (mode) { setLiveMode(mode); localStorage.setItem('live_mode', mode); }
+                setShowLiveModal(true);
+            }
             function openTalkWith(mode) {
                 setLiveMode(mode); localStorage.setItem('live_mode', mode);
                 setLiveFilter('smart'); localStorage.setItem('live_filter', 'smart');
@@ -605,6 +646,12 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             }
 
             async function loadPracticeWords(filter) {
+                if (filter === 'preset' && livePresetRef.current) {
+                    const ids = livePresetRef.current.map(w => w.id);
+                    const cols = 'id, vocabulary, synonyms, context, family, difficulty, favourite, last_practiced_date' + (memoryState === 'ready' ? ', ' + MEMORY_COLUMNS : '');
+                    const { data } = await supabase.from('vocabulary_v4').select(cols).in('id', ids);
+                    return data || [];
+                }
                 const cols = 'id, vocabulary, synonyms, context, family, difficulty, favourite, last_practiced_date' + (memoryState === 'ready' ? ', ' + MEMORY_COLUMNS : '');
                 const { data, error } = await practiceQuery(filter, cols).limit(5000);
                 if (error || !data) return [];
@@ -1000,6 +1047,7 @@ WRITTEN CHAT RULES:
                 liveTextTokenRef.current++; // 🆕 V15.08: the ✕ cancels the exercise
                 liveCardsRef.current = [];
                 setLiveCards([]);
+                if (liveFilter === 'preset') { livePresetRef.current = null; setLiveFilter(localStorage.getItem('live_filter') === 'preset' ? 'smart' : (localStorage.getItem('live_filter') || 'smart')); }
                 setLiveStatus('idle');
                 setLiveInput('');
                 liveWordsRef.current = [];
@@ -1149,7 +1197,8 @@ WRITTEN CHAT RULES:
                         if (res) ok++;
                     }
                     setLiveEval(prev => ({ ...prev, saving: false, saved: ok, failed: items.length - ok }));
-                    loadToday(); // 🆕 V16.2
+                    if (liveMode === 'voice') localStorage.setItem('talk_voice_done', localDay()); // 🆕 V16.3
+                    loadToday();
                     return;
                 }
                 const changes = liveEval.rows.filter(r => r.apply && r.proposed && r.proposed !== r.current);
@@ -1846,7 +1895,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                 const keys = ['smart', 'current', 'top_favourites', 'favourites', 'passive', 'emerging', 'all'];
                 const queries = Object.fromEntries(keys.map(k => [k, practiceQuery(k, 'id', { count: 'exact', head: true })]));
                 Promise.all(Object.entries(queries).map(async ([k, q]) => [k, (await q).count]))
-                    .then(entries => setLiveCounts(Object.fromEntries(entries)))
+                    .then(entries => setLiveCounts(prev => ({ ...Object.fromEntries(entries), preset: prev.preset })))
                     .catch(() => {});
             }, [showLiveModal, search, familyFilter, difficultyFilter, favouriteLevel]);
             // 🆕 V15.08: words the learner has already used in this chat (code-based, same as the summary)
@@ -3806,8 +3855,13 @@ Return ONLY valid JSON, no explanation.` }],
                     sortedWords = sortedWords.sort(() => Math.random() - 0.5);
                 }
                 
-                // Launch appropriate exercise
-                switch(drillDownExercise) {
+                await launchExerciseWithWords(drillDownExercise, sortedWords);
+            }
+
+            // 🆕 V16.3: start any exercise with a given list of words (Statistics, Today)
+            async function launchExerciseWithWords(exercise, sortedWords) {
+                if (exercise === 'talk') { openTalkPreset(sortedWords); return; }
+                switch(exercise) {
                     case 'flashcard':
                         setFlashcardWords(sortedWords);
                         setFlashcardIndex(0);
@@ -7326,8 +7380,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             {memoryState === 'ready' && (
                                 <button type="button" onClick={() => { loadToday(); setShowToday(true); }}
                                     title="Your practice for today"
-                                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[10px] lg:text-xs font-black whitespace-nowrap transition-colors ${today && today.due.length ? 'bg-orange-500/15 text-orange-300 border-orange-400/50 hover:bg-orange-500/25 animate-pulse' : 'bg-teal-500/15 text-teal-300 border-teal-400/50 hover:bg-teal-500/25'}`}>
-                                    📅 Today{today ? ` · ${today.due.length} due` : ''}{today && today.streak ? ` · 🔥${today.streak}` : ''}
+                                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[10px] lg:text-xs font-black whitespace-nowrap transition-colors ${today && today.status.some(x => !x.done) ? 'bg-orange-500/15 text-orange-300 border-orange-400/50 hover:bg-orange-500/25 animate-pulse' : 'bg-teal-500/15 text-teal-300 border-teal-400/50 hover:bg-teal-500/25'}`}>
+                                    📅 Today{today ? ` · ${today.status.filter(x => x.done).length}/${today.plan.steps.length} ✓` : ''}{today && today.streak ? ` · 🔥${today.streak}` : ''}
                                 </button>
                             )}
                             <button
@@ -7352,7 +7406,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v16.2</span>
+                                        English Booster <span className="version-text">v16.3</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -7844,6 +7898,20 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             <label className="text-[10px] uppercase font-black text-slate-400 tracking-widest">🧠 Memory system</label>
                                             <button type="button" onClick={() => setShowLearningInfo(true)} className="px-3 py-1.5 text-xs font-bold rounded-lg bg-slate-800 border border-white/10 text-teal-300 hover:text-white">ℹ️ How your learning works</button>
                                         </div>
+                                        {memoryState === 'ready' && (
+                                            <div className="grid grid-cols-2 gap-3 mt-3">
+                                                <label className="text-xs text-slate-400">Minutes per day
+                                                    <select value={dailyMinutes} onChange={e => { const v = Number(e.target.value); setDailyMinutes(v); localStorage.setItem('daily_minutes', String(v)); }} className="w-full mt-1 p-2 rounded-lg text-sm font-bold">
+                                                        {[10, 15, 20, 30, 45, 60].map(n => <option key={n} value={n}>{n} min</option>)}
+                                                    </select>
+                                                </label>
+                                                <label className="text-xs text-slate-400">New words per day
+                                                    <select value={newPerDay} onChange={e => { const v = Number(e.target.value); setNewPerDay(v); localStorage.setItem('new_words_per_day', String(v)); }} className="w-full mt-1 p-2 rounded-lg text-sm font-bold">
+                                                        {[0, 3, 5, 8, 10, 15].map(n => <option key={n} value={n}>{n}</option>)}
+                                                    </select>
+                                                </label>
+                                            </div>
+                                        )}
                                         {memoryState === 'ready' && <p className="text-xs text-green-400 mt-2">✓ Active — every exercise updates your memory and levels.{memoryMigrated ? ` ${memoryMigrated} words moved from the old levels.` : ''}</p>}
                                         {memoryState === 'checking' && <p className="text-xs text-slate-400 mt-2">Checking…</p>}
                                         {memoryState === 'missing' && (
@@ -12173,7 +12241,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                                                 {/* 🆕 V16.2: Talk to me */}
                                                 {statsData.exercises.talk && (
-                                                <div className="w-full bg-indigo-900/20 px-3 sm:px-4 py-2.5 rounded-xl border border-indigo-500/20">
+                                                <button onClick={() => openExerciseDrillDown('talk')} className="w-full text-left bg-indigo-900/20 hover:bg-indigo-900/40 px-3 sm:px-4 py-2.5 rounded-xl transition-all border border-indigo-500/20">
                                                     <div className="flex flex-wrap justify-between items-center gap-1">
                                                         <div className="flex items-center gap-1.5">
                                                             <span className="text-white font-bold text-sm">🎙️ Talk to me</span>
@@ -12186,7 +12254,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             <span className="text-indigo-300 font-black">{statsData.exercises.talk.count} practiced</span>
                                                         </div>
                                                     </div>
-                                                </div>
+                                                </button>
                                                 )}
                                                 <p className="text-[10px] text-slate-500 px-1">The badge shows what each exercise proves to your memory. Colours are the words' current level, shared by all exercises. Writing adds production evidence too but has no counter.</p>
 
@@ -12215,6 +12283,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             {drillDownExercise === 'selection' && '✓ Selection Difficult Words'}
                                             {drillDownExercise === 'guesswork' && '✏️ Guesswork Difficult Words'}
                                             {drillDownExercise === 'translation' && '🌍 Translation Difficult Words'}
+                                            {drillDownExercise === 'talk' && '🎙️ Talk to me Words'}
                                         </h2>
                                         <p className="text-slate-400 text-sm mt-2">
                                             {drillDownExercise === 'flashcard' && 'All practiced words — ordered by difficulty (Passive → Active)'}
@@ -12222,6 +12291,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             {drillDownExercise === 'selection' && 'All practiced words — ordered by avg attempts (most failed first)'}
                                             {drillDownExercise === 'guesswork' && 'All practiced words — ordered by difficulty (Passive → Active)'}
                                             {drillDownExercise === 'translation' && 'All practiced words — ordered by grade (lowest first)'}
+                                            {drillDownExercise === 'talk' && 'All words practised in Talk to me — ordered by level (Passive → Active). Selected words open in Talk to me.'}
                                         </p>
                                     </div>
                                     <button onClick={() => { setShowExerciseDrillDown(false); setShowStats(true); }} className="text-slate-400 hover:text-white text-3xl">&times;</button>
@@ -12676,6 +12746,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         <button type="button" onClick={() => setShowLearningInfo(true)} className="self-end text-xs font-bold text-teal-300 hover:text-white">ℹ️ How your learning works</button>
                                         <p className="text-slate-400 text-sm mb-1">Choose which words to practise, then start.{liveMode === 'voice' ? ' Headphones help: they stop the tutor hearing itself.' : ''}</p>
                                         {[
+                                            ...(livePresetRef.current ? [{ key: 'preset', label: '📌 Chosen words', desc: 'From Today or Statistics', info: 'The words chosen for you by Today\'s session, or the ones you selected in Statistics.' }] : []),
                                             { key: 'smart',          label: '🧠 Smart selection', desc: 'Words to activate, oldest first',
                                               info: 'Picks the words most worth practising now: Emerging first, then Passive and favourites, prioritising those you have never practised or not for a long time. Active (already learnt) words are left out. A little randomness keeps sessions varied.' },
                                             { key: 'current',        label: '🔎 Current list filters', desc: 'Same filters as your list',
@@ -12703,7 +12774,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             </button>
                                         ))}
                                         {(() => {
-                                            const info = { smart: 'Picks the words most worth practising now: Emerging first, then Passive and favourites, prioritising those never practised or not for a long time. Active (already learnt) words are left out.', current: 'Uses exactly the filters set on your main word list (search, family, difficulty, favourites), like the other exercises.', top_favourites: 'Only your ⭐⭐ words, at random.', favourites: 'All your favourites (⭐ and ⭐⭐), at random.', passive: 'Words you understand but do not use yet.', emerging: 'Words you have started to use — the closest to becoming Active.', all: 'Any word from your vocabulary, at random.' }[liveFilter];
+                                            const info = { preset: 'The words chosen for you by Today\'s session, or the ones you selected in Statistics.', smart: 'Picks the words most worth practising now: Emerging first, then Passive and favourites, prioritising those never practised or not for a long time. Active (already learnt) words are left out.', current: 'Uses exactly the filters set on your main word list (search, family, difficulty, favourites), like the other exercises.', top_favourites: 'Only your ⭐⭐ words, at random.', favourites: 'All your favourites (⭐ and ⭐⭐), at random.', passive: 'Words you understand but do not use yet.', emerging: 'Words you have started to use — the closest to becoming Active.', all: 'Any word from your vocabulary, at random.' }[liveFilter];
                                             return info ? <div className="text-xs text-teal-200/80 bg-teal-900/20 border border-teal-700/30 rounded-xl p-3">ℹ️ {info}</div> : null;
                                         })()}
                                         <div className="flex items-center gap-2 mt-1">
@@ -12860,7 +12931,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             </div>
                         </div>
                     )}
-                    {/* 🆕 V16.2: Today */}
+                    {/* 🆕 V16.3: Today — guided session */}
                     {showToday && (
                         <div className="fixed inset-0 bg-black/90 z-[110] flex items-center justify-center p-2 sm:p-4" onClick={() => setShowToday(false)}>
                             <div className="glass-card p-4 sm:p-8 rounded-3xl w-full max-w-2xl overflow-y-auto custom-scroll space-y-4" style={{maxHeight: '96dvh'}} onClick={e => e.stopPropagation()}>
@@ -12871,57 +12942,92 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         <button onClick={() => setShowToday(false)} className="text-slate-400 hover:text-white text-3xl">&times;</button>
                                     </div>
                                 </div>
-                                {!today ? <div className="text-center py-8 text-slate-400 animate-pulse">Loading…</div> : (
-                                    <>
-                                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                                            {[
-                                                ['🎯', today.due.length, 'due now', 'text-orange-300'],
-                                                ['🔥', today.streak, today.streak === 1 ? 'day streak' : 'days streak', 'text-yellow-300'],
-                                                ['📈', today.week, 'practised this week', 'text-teal-300'],
-                                                ['🏆', today.automatic, 'automatic', 'text-green-300']
-                                            ].map(([icon, n, label, color]) => (
-                                                <div key={label} className="text-center bg-slate-800/60 border border-white/5 rounded-xl py-3">
-                                                    <div className={`text-2xl font-black ${color}`}>{icon} {n}</div>
-                                                    <div className="text-[10px] uppercase font-black text-slate-500 tracking-wider">{label}</div>
-                                                </div>
-                                            ))}
-                                        </div>
-                                        <div className="text-xs text-slate-400">
-                                            {today.dueProd} to <b className="text-white">produce</b> · {today.dueRec} to <b className="text-white">recognise</b> · {today.total} words in your memory ({today.levels.Active} Active · {today.levels.Emerging} Emerging · {today.levels.Passive} Passive)
-                                        </div>
-                                        {today.due.length > 0 ? (
-                                            <div className="flex flex-wrap gap-1.5">
-                                                {today.due.slice(0, 24).map(w => (
-                                                    <span key={w.id} className="text-[11px] px-2 py-1 rounded-full bg-orange-900/20 border border-orange-500/30 text-orange-200">{w.vocabulary}</span>
+                                {!today ? <div className="text-center py-8 text-slate-400 animate-pulse">Preparing your session…</div> : (() => {
+                                    const steps = today.plan.steps;
+                                    const next = steps.findIndex((st, i) => !today.status[i].done);
+                                    const allDone = next === -1;
+                                    const help = {
+                                        recognise: 'Flashcards: do you know what it means? New words start here.',
+                                        recall: 'Writing chat: work the word out from clues and write it.',
+                                        produce: 'Translation: use the word in a full sentence.',
+                                        use: 'A short voice conversation using today\'s words.'
+                                    };
+                                    return (
+                                        <>
+                                            <div className="grid grid-cols-4 gap-2">
+                                                {[['🔥', today.streak, 'streak'], ['📈', today.week, 'this week'], ['🧠', today.total, 'in memory'], ['🏆', today.automatic, 'automatic']].map(([icon, n, label]) => (
+                                                    <div key={label} className="text-center bg-slate-800/60 border border-white/5 rounded-xl py-2">
+                                                        <div className="text-lg sm:text-2xl font-black text-white">{icon} {n}</div>
+                                                        <div className="text-[9px] sm:text-[10px] uppercase font-black text-slate-500 tracking-wider">{label}</div>
+                                                    </div>
                                                 ))}
-                                                {today.due.length > 24 && <span className="text-[11px] px-2 py-1 text-slate-500">+{today.due.length - 24} more</span>}
                                             </div>
-                                        ) : (
-                                            <div className="p-4 rounded-xl bg-green-900/20 border border-green-500/30 text-green-200 text-sm text-center">✅ Nothing due right now. A short session with new words will still help.</div>
-                                        )}
-                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                            <button onClick={() => openTalkWith('text')} className="py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-sm">✍️ Writing practice</button>
-                                            <button onClick={() => openTalkWith('voice')} className="py-4 rounded-2xl bg-indigo-600 hover:bg-indigo-500 text-white font-black uppercase text-sm">🎙️ Conversation</button>
-                                        </div>
-                                        <p className="text-[11px] text-slate-500 text-center">Both use 🧠 Smart selection: the words due now come first. Suggested routine: writing practice first, then a short conversation.</p>
-                                        <div>
-                                            <div className="text-[10px] uppercase font-black text-slate-500 tracking-widest mb-2">Next 7 days</div>
-                                            <div className="flex items-end gap-1.5 h-20">
-                                                {today.forecast.map((n, i) => {
-                                                    const max = Math.max(1, ...today.forecast);
-                                                    const day = new Date(Date.now() + i * 86400000).toLocaleDateString('en-GB', { weekday: 'short' });
-                                                    return (
-                                                        <div key={i} className="flex-1 flex flex-col items-center justify-end gap-1 h-full">
-                                                            <span className="text-[10px] text-slate-400">{n}</span>
-                                                            <div className="w-full rounded-t bg-teal-500/60" style={{ height: `${Math.max(4, (n / max) * 100)}%` }} />
-                                                            <span className="text-[10px] text-slate-500">{i === 0 ? 'Today' : day}</span>
-                                                        </div>
-                                                    );
-                                                })}
+
+                                            <div className="text-xs text-slate-400">
+                                                Today's session · about <b className="text-white">{today.plan.estimated} min</b> of your {today.plan.minutes}
+                                                {(today.plan.left.prod + today.plan.left.rec) > 0 && <> · {today.plan.left.prod + today.plan.left.rec} more words wait for tomorrow</>}
                                             </div>
-                                        </div>
-                                    </>
-                                )}
+
+                                            {steps.length === 0 ? (
+                                                <div className="p-4 rounded-xl bg-green-900/20 border border-green-500/30 text-green-200 text-sm text-center">✅ Nothing to review today and no new favourites to start. Enjoy free practice!</div>
+                                            ) : (
+                                                <div className="space-y-2">
+                                                    {steps.map((st, i) => {
+                                                        const stt = today.status[i];
+                                                        const isNext = i === next;
+                                                        return (
+                                                            <div key={st.key} className={`p-3 rounded-xl border ${stt.done ? 'border-green-500/40 bg-green-900/20' : isNext ? 'border-teal-400/60 bg-teal-900/20' : 'border-white/10 bg-slate-800/40'}`}>
+                                                                <div className="flex items-center gap-3">
+                                                                    <span className="text-xl">{stt.done ? '✅' : st.icon}</span>
+                                                                    <div className="flex-1 min-w-0">
+                                                                        <div className="font-black text-white text-sm">{i + 1}. {st.title} <span className="font-bold text-slate-400">· {st.ids.length} word{st.ids.length > 1 ? 's' : ''}{st.newIds && st.newIds.length ? ` (${st.newIds.length} new)` : ''}</span></div>
+                                                                        <div className="text-[11px] text-slate-400">{help[st.key]}</div>
+                                                                    </div>
+                                                                    {!stt.done && st.exercise !== 'talk-voice' && <span className="text-[10px] text-slate-500 whitespace-nowrap">{stt.practised}/{stt.total}</span>}
+                                                                    {!stt.done && !isNext && <button onClick={() => startTodayStep(st)} className="text-[11px] font-black text-teal-300 hover:text-white whitespace-nowrap">Start</button>}
+                                                                </div>
+                                                                <div className="flex flex-wrap gap-1 mt-2">
+                                                                    {st.ids.slice(0, 12).map(id => <span key={id} className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-900/60 text-slate-300">{today.names[id]}</span>)}
+                                                                    {st.ids.length > 12 && <span className="text-[10px] text-slate-500">+{st.ids.length - 12}</span>}
+                                                                </div>
+                                                            </div>
+                                                        );
+                                                    })}
+                                                </div>
+                                            )}
+
+                                            {steps.length > 0 && (allDone ? (
+                                                <div className="p-4 rounded-xl bg-green-900/30 border border-green-500/40 text-green-200 text-center font-black">🎉 Today's session is done. See you tomorrow!</div>
+                                            ) : (
+                                                <button onClick={() => startTodayStep(steps[next])} className="w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase">
+                                                    ▶ {next === 0 && today.status.every(x => !x.done) ? "Start today's session" : `Continue: ${steps[next].title}`}
+                                                </button>
+                                            ))}
+                                            <p className="text-[11px] text-slate-500 text-center">After each exercise, come back here: finished steps get their ✓ automatically. Every exercise you do freely also counts towards your memory.</p>
+
+                                            <div>
+                                                <div className="text-[10px] uppercase font-black text-slate-500 tracking-widest mb-2">Coming up · words due each day</div>
+                                                <div className="flex items-end gap-1.5 h-20">
+                                                    {today.forecast.map((n, i) => {
+                                                        const max = Math.max(1, ...today.forecast);
+                                                        const day = new Date(Date.now() + i * 86400000).toLocaleDateString('en-GB', { weekday: 'short' });
+                                                        return (
+                                                            <div key={i} className="flex-1 flex flex-col items-center justify-end gap-1 h-full">
+                                                                <span className="text-[10px] text-slate-400">{n}</span>
+                                                                <div className="w-full rounded-t bg-teal-500/60" style={{ height: `${Math.max(4, (n / max) * 100)}%` }} />
+                                                                <span className="text-[10px] text-slate-500">{i === 0 ? 'Today' : day}</span>
+                                                            </div>
+                                                        );
+                                                    })}
+                                                </div>
+                                                <p className="text-[10px] text-slate-500 mt-1">Today includes anything overdue. Your daily session takes what fits in your time; the rest moves to the next days.</p>
+                                            </div>
+                                            <div className="flex justify-end">
+                                                <button onClick={() => loadToday({ rebuild: true })} className="text-[11px] font-bold text-slate-500 hover:text-white">↻ Rebuild today's plan</button>
+                                            </div>
+                                        </>
+                                    );
+                                })()}
                             </div>
                         </div>
                     )}

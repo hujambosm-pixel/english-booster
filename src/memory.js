@@ -169,3 +169,78 @@ ALTER TABLE vocabulary_v4
 
 -- 39 words had the text 'NULL' as their level instead of an empty value
 UPDATE vocabulary_v4 SET difficulty = NULL WHERE difficulty = 'NULL';`;
+
+// ---------------------------------------------------------------------------
+// V16.3: daily plan — the app decides which words to practise today and in which exercise.
+
+/** End of the local calendar day (due dates are handled by day, not by hour). */
+export function endOfToday(now = Date.now()) {
+    const d = new Date(now);
+    d.setHours(23, 59, 59, 999);
+    return d.getTime();
+}
+
+export function localDay(t = Date.now()) {
+    return new Date(t).toLocaleDateString('en-CA');
+}
+
+const COST = { recognise: 0.3, recall: 1.5, produce: 2, conversation: 5 }; // minutes per word / per conversation
+
+/**
+ * Build today's guided session within a time budget.
+ * words: words with memory fields (+ vocabulary, context, favourite)
+ * newCandidates: favourites never practised, best first
+ */
+export function buildDailyPlan(words, newCandidates, { minutes = 20, newPerDay = 5 } = {}, now = Date.now()) {
+    const end = endOfToday(now);
+    const due = (w, k) => w[k] && new Date(w[k]).getTime() <= end;
+    const byPriority = (a, b) => practicePriority(b, now) - practicePriority(a, now);
+
+    const prodDue = words.filter(w => due(w, 'prod_due')).sort(byPriority);
+    const recDue = words.filter(w => due(w, 'rec_due') && !due(w, 'prod_due')).sort(byPriority);
+
+    let budget = minutes;
+    const useConversation = minutes >= 15;
+    if (useConversation) budget -= COST.conversation;
+
+    const fresh = newCandidates.slice(0, newPerDay);
+    budget -= fresh.length * COST.recognise;
+
+    const recall = [], produce = [], recognise = [];
+    for (const w of prodDue) {
+        // weak production memory → recall it first; strong → use it in a full sentence (needs an example)
+        const strong = (Number(w.prod_stability) || 0) >= 7 && w.context;
+        const cost = strong ? COST.produce : COST.recall;
+        if (budget - cost < 0) break;
+        budget -= cost;
+        (strong ? produce : recall).push(w);
+    }
+    for (const w of recDue) {
+        if (budget - COST.recognise < 0) break;
+        budget -= COST.recognise;
+        recognise.push(w);
+    }
+
+    const steps = [
+        { key: 'recognise', exercise: 'flashcard', title: 'Recognise', icon: '👀', ids: [...recognise, ...fresh].map(w => w.id), newIds: fresh.map(w => w.id) },
+        { key: 'recall', exercise: 'talk-text', title: 'Recall', icon: '🧩', ids: recall.map(w => w.id) },
+        { key: 'produce', exercise: 'translation', title: 'Produce', icon: '✍️', ids: produce.map(w => w.id) },
+        { key: 'use', exercise: 'talk-voice', title: 'Use it in conversation', icon: '🎙️', ids: useConversation ? [...recall, ...produce, ...recognise].slice(0, 8).map(w => w.id) : [] }
+    ].filter(s => s.ids.length);
+
+    const left = { prod: prodDue.length - recall.length - produce.length, rec: recDue.length - recognise.length };
+    return { day: localDay(now), minutes, steps, left, estimated: Math.round(minutes - budget) };
+}
+
+/** How many words come back on each of the next `days` calendar days (overdue counts as today). */
+export function dueForecast(words, days = 7, now = Date.now()) {
+    const out = Array(days).fill(0);
+    const startToday = new Date(now); startToday.setHours(0, 0, 0, 0);
+    for (const w of words) {
+        const ds = ['rec_due', 'prod_due'].map(k => w[k]).filter(Boolean).map(d => new Date(d).getTime());
+        if (!ds.length) continue;
+        const idx = Math.max(0, Math.floor((Math.min(...ds) - startToday.getTime()) / 86400000));
+        if (idx < days) out[idx]++;
+    }
+    return out;
+}
