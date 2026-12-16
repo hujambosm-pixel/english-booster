@@ -130,6 +130,7 @@ Card:
 - context: ${data.context || '(empty)'}
 
 Check: (1) is the family right for this meaning? (2) is EACH synonym an exact synonym of THIS meaning (not of another meaning)? (3) does the context use the word with this meaning, naturally and correctly?
+In "problem", explain in one short, specific sentence WHY it is wrong (e.g. "it is a fixed figurative phrase, so Idiom, not Chunk"), never just "incorrect".
 Only talk about terms that literally appear on the card above. Never suggest a synonym that is already in the list. If everything is fine, return "ok": true and an empty "issues" list.
 Reply ONLY with JSON: {"ok": true|false, "issues": [{"field": "family|synonyms|context", "problem": "short", "suggestion": "corrected value"}], "bad_synonyms": ["..."]}`;
 }
@@ -143,7 +144,7 @@ export function cleanSynonyms(list, term) {
  * Full fill for one word. `ask(prompt, json)` is the app's AI call (Groq first, Gemini fallback).
  * `chooseSense(senses)` is optional: when given (guided ✨), the learner picks; otherwise the AI does.
  */
-export async function enrichWord(term, existing, ask, { senseIndex = null } = {}) {
+export async function enrichWord(term, existing, ask, { senseIndex = null, keep = [] } = {}) {
     const senses = await lookupMeanings(term);
     let sense = null, senseConfidence = 'none';
     if (senses.length === 1) { sense = senses[0]; senseConfidence = 'high'; }
@@ -163,7 +164,14 @@ export async function enrichWord(term, existing, ask, { senseIndex = null } = {}
         context: String((gen && gen.context) || '').trim()
     };
     const freq = await measuredFrequency(term);
-    const usage = freq ? freq.level : (['very common', 'common', 'uncommon', 'rare'].includes(gen && gen.usage) ? gen.usage : null);
+    let usage = freq ? freq.level : (['very common', 'common', 'uncommon', 'rare'].includes(gen && gen.usage) ? gen.usage : null);
+    // V16.9: fields that are fine stay as they are; the AI text is only offered as an alternative
+    const proposals = { ...data, usage_level: usage };
+    const kept = [];
+    for (const k of keep) {
+        if (k === 'usage_level') { if (!freq && existing.usage_level) { usage = existing.usage_level; kept.push(k); } continue; }
+        if (existing[k] && String(existing[k]).trim()) { data[k] = String(existing[k]).trim(); kept.push(k); }
+    }
     let check = await checkData(term, sense, data, ask);
     let removed = [];
     if (check.bad_synonyms.length) {
@@ -178,12 +186,13 @@ export async function enrichWord(term, existing, ask, { senseIndex = null } = {}
     return {
         senses, sense, senseConfidence,
         data: { ...data, usage_level: usage },
+        proposals, kept,
         sources: {
             meaning: sense ? sense.source : 'AI (not in dictionary)',
-            family: sense ? `${sense.source} + AI` : 'AI',
-            synonyms: (sense && sense.synonyms.length) ? 'dictionary + AI, checked' : 'AI, checked',
-            usage_level: freq ? `measured${freq.zipf != null ? ` (Zipf ${freq.zipf})` : ' (not in top 100k words)'}` : 'AI estimate',
-            context: 'AI, checked'
+            family: kept.includes('family') ? 'yours, checked' : sense ? `${sense.source} + AI` : 'AI',
+            synonyms: kept.includes('synonyms') ? 'yours, checked' : (sense && sense.synonyms.length) ? 'dictionary + AI, checked' : 'AI, checked',
+            usage_level: freq ? `measured${freq.zipf != null ? ` (Zipf ${freq.zipf})` : ' (not in top 100k words)'}` : kept.includes('usage_level') ? 'yours (AI can only estimate phrases)' : 'AI estimate',
+            context: kept.includes('context') ? 'yours, checked' : 'AI, checked'
         },
         check,
         // auto-checked only when the AI was sure of the meaning and the check found nothing
