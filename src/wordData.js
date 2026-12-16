@@ -130,6 +130,7 @@ Card:
 - context: ${data.context || '(empty)'}
 
 Check: (1) is the family right for this meaning? (2) is EACH synonym an exact synonym of THIS meaning (not of another meaning)? (3) does the context use the word with this meaning, naturally and correctly?
+Only talk about terms that literally appear on the card above. Never suggest a synonym that is already in the list. If everything is fine, return "ok": true and an empty "issues" list.
 Reply ONLY with JSON: {"ok": true|false, "issues": [{"field": "family|synonyms|context", "problem": "short", "suggestion": "corrected value"}], "bad_synonyms": ["..."]}`;
 }
 
@@ -163,11 +164,17 @@ export async function enrichWord(term, existing, ask, { senseIndex = null } = {}
     };
     const freq = await measuredFrequency(term);
     const usage = freq ? freq.level : (['very common', 'common', 'uncommon', 'rare'].includes(gen && gen.usage) ? gen.usage : null);
-    const check = await checkData(term, sense, data, ask);
-    if (check.bad_synonyms && check.bad_synonyms.length) {
+    let check = await checkData(term, sense, data, ask);
+    let removed = [];
+    if (check.bad_synonyms.length) {
         const bad = new Set(check.bad_synonyms.map(s => s.toLowerCase()));
-        data.synonyms = data.synonyms.split(', ').filter(s => s && !bad.has(s.toLowerCase())).join(', ');
+        const list = data.synonyms.split(', ').filter(Boolean);
+        removed = list.filter(s => bad.has(s.toLowerCase()));
+        data.synonyms = list.filter(s => !bad.has(s.toLowerCase())).join(', ');
+        // V16.8: check the card again AS IT IS NOW, so the message never talks about removed words
+        if (removed.length) check = await checkData(term, sense, data, ask);
     }
+    check.removed = removed;
     return {
         senses, sense, senseConfidence,
         data: { ...data, usage_level: usage },
@@ -188,7 +195,22 @@ export async function enrichWord(term, existing, ask, { senseIndex = null } = {}
 export async function checkData(term, sense, data, ask) {
     const res = await ask(checkPrompt(term, sense, data), true).catch(() => null);
     if (!res || typeof res.ok !== 'boolean') return { ok: false, issues: [{ field: 'all', problem: 'check failed', suggestion: '' }], bad_synonyms: [] };
-    return { ok: res.ok, issues: Array.isArray(res.issues) ? res.issues.filter(i => i && i.field) : [], bad_synonyms: Array.isArray(res.bad_synonyms) ? res.bad_synonyms : [] };
+    // V16.8: keep only what is really on the card — no invented terms, no suggesting what is already there
+    const syns = String(data.synonyms || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+    const card = [data.family, data.synonyms, data.context].join(' | ').toLowerCase();
+    const bad = (Array.isArray(res.bad_synonyms) ? res.bad_synonyms : []).filter(b => syns.includes(String(b).trim().toLowerCase()));
+    const quoted = t => (String(t || '').match(/["'‘“]([^"'’”]{2,40})["'’”]/g) || []).map(q => q.slice(1, -1).toLowerCase());
+    const issues = (Array.isArray(res.issues) ? res.issues : []).filter(i => i && i.field).filter(i => {
+        // a problem that quotes a term the card doesn't contain is invented → drop it
+        if (quoted(i.problem).some(q => !card.includes(q))) return false;
+        if (i.field === 'synonyms' && i.suggestion) {
+            const sug = String(i.suggestion).split(/,| or /).map(x => x.replace(/["'“”‘’]/g, '').trim().toLowerCase()).filter(Boolean);
+            if (sug.length && sug.every(x => syns.includes(x)) && !bad.length) return false; // suggests what is already there
+        }
+        return true;
+    });
+    const ok = res.ok || (issues.length === 0 && bad.length === 0);
+    return { ok, issues, bad_synonyms: bad };
 }
 
 /** Background check of a stored word: finds its meaning from its own context, then checks it. */

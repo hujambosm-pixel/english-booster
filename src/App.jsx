@@ -7540,7 +7540,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v16.7</span>
+                                        English Booster <span className="version-text">v16.8</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -13086,7 +13086,6 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                 {verifyPanel.step === 'result' && (() => {
                                     const r = verifyPanel.result, ed = verifyPanel.edit, ex = verifyPanel.existing || {};
                                     const setEd = (k, v) => setVerifyPanel(p => ({ ...p, edit: { ...p.edit, [k]: v } }));
-                                    const bad = new Set((r.check.bad_synonyms || []).map(x => x.toLowerCase()));
                                     const Row = ({ label, k, children }) => (
                                         <div>
                                             <div className="flex items-center justify-between"><span className="text-[10px] uppercase font-black text-slate-400 tracking-widest">{label}</span><span className="text-[10px] text-slate-500">{r.sources[k]}</span></div>
@@ -13102,7 +13101,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             </Row>
                                             <Row label="Synonyms" k="synonyms">
                                                 <input value={ed.synonyms || ''} onChange={e => setEd('synonyms', e.target.value)} className="w-full mt-1 p-2 rounded-lg" />
-                                                {bad.size > 0 && <div className="text-[10px] text-red-300 mt-1">Removed (another meaning): {[...bad].join(', ')}</div>}
+                                                {(r.check.removed || []).length > 0 && <div className="text-[10px] text-red-300 mt-1">Removed (another meaning): {r.check.removed.join(', ')}</div>}
                                             </Row>
                                             <Row label="Frequency" k="usage_level">
                                                 <select value={ed.usage_level || ''} onChange={e => setEd('usage_level', e.target.value)} className="w-full mt-1 p-2 rounded-lg font-bold">
@@ -13113,7 +13112,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 <textarea value={ed.context || ''} onChange={e => setEd('context', e.target.value)} rows="3" className="w-full mt-1 p-2 rounded-lg" />
                                             </Row>
                                             <div className={`p-3 rounded-xl border text-xs ${r.check.ok ? 'border-green-500/40 bg-green-900/20 text-green-200' : 'border-orange-500/40 bg-orange-900/20 text-orange-200'}`}>
-                                                {r.check.ok ? '✓ Independent check: no problems found.' : <>⚠ The check found something:<ul className="list-disc pl-4 mt-1">{r.check.issues.map((i, k) => <li key={k}>{i.field}: {i.problem}{i.suggestion ? ` → ${i.suggestion}` : ''}</li>)}</ul></>}
+                                                {r.check.ok ? `✓ Independent check: no problems found${(r.check.removed || []).length ? ' after removing the synonyms above' : ''}.` : <>⚠ The check found something:<ul className="list-disc pl-4 mt-1">{r.check.issues.map((i, k) => <li key={k}>{i.field}: {i.problem}{i.suggestion ? ` → ${i.suggestion}` : ''}</li>)}</ul></>}
                                                 {r.senseConfidence === 'low' && <div className="mt-1">The meaning was chosen with low confidence — please confirm it.</div>}
                                             </div>
                                             <div className="grid grid-cols-2 gap-2">
