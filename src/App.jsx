@@ -204,7 +204,8 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             const [writingPrompt, setWritingPrompt] = useState(localStorage.getItem('writing_prompt') || localStorage.getItem('writing_prompt__default') || DEFAULT_WRITING_PROMPT); // 🆕 V15.14
             const [geminiLiveVoice, setGeminiLiveVoice] = useState(localStorage.getItem('gemini_live_voice') || '');
             const [showLiveModal, setShowLiveModal] = useState(false);
-            const [liveFilter, setLiveFilter] = useState('favourites');
+            const [liveFilter, setLiveFilter] = useState(localStorage.getItem('live_filter') || 'smart'); // 🆕 V15.21: smart by default
+            const [liveSessionSize, setLiveSessionSize] = useState(Number(localStorage.getItem('live_session_size')) || 8); // 🆕 V15.21
             const [liveStatus, setLiveStatus] = useState('idle'); // idle | loading | connecting | listening | speaking | reconnecting
             const [liveTranscript, setLiveTranscript] = useState([]);
             const [liveError, setLiveError] = useState('');
@@ -466,21 +467,58 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             }
 
             // 🆕 V15.05: ---------- Talk to me with Gemini Live ----------
-            async function loadPracticeWords(filter) {
-                let query = supabase.from('vocabulary_v4').select('id, vocabulary, synonyms, context, family, difficulty').is('deleted_at', null);
+            // 🆕 V15.21: the same filters the main list and the other exercises use
+            function applyListFilters(query) {
+                if (search) query = query.or(`vocabulary.ilike.%${search}%,synonyms.ilike.%${search}%`);
+                if (familyFilter !== 'All') query = query.eq('family', familyFilter);
+                if (difficultyFilter !== 'All') query = query.eq('difficulty', difficultyFilter);
+                if (favouriteLevel === 1) query = query.eq('favourite', 1);
+                else if (favouriteLevel === 2) query = query.eq('favourite', 2);
+                else if (favouriteLevel === 3) query = query.in('favourite', [1, 2]);
+                return query;
+            }
+
+            function practiceQuery(filter, columns, opts) {
+                let query = supabase.from('vocabulary_v4').select(columns, opts).is('deleted_at', null);
                 if (filter === 'favourites') query = query.in('favourite', [1, 2]);
                 else if (filter === 'top_favourites') query = query.eq('favourite', 2);
                 else if (filter === 'passive') query = query.eq('difficulty', 'Passive');
                 else if (filter === 'emerging') query = query.eq('difficulty', 'Emerging');
-                const { data, error } = await query;
+                else if (filter === 'current') query = applyListFilters(query);
+                // smart: words still to be activated — favourites, Passive or Emerging, never Active (already learnt)
+                else if (filter === 'smart') query = query.or('favourite.in.(1,2),difficulty.in.(Passive,Emerging)').or('difficulty.is.null,difficulty.neq.Active');
+                return query;
+            }
+
+            // 🆕 V15.21: smart score — closest to being activated, longest without practice, favourites
+            function smartScore(w) {
+                let score = { Emerging: 4, Passive: 2 }[w.difficulty] ?? 1;
+                score += w.favourite === 2 ? 2 : w.favourite === 1 ? 1 : 0;
+                if (!w.last_practiced_date) score += 3;
+                else score += Math.min((Date.now() - new Date(w.last_practiced_date).getTime()) / 86400000 / 7, 3); // +1 per week, max 3
+                return score + Math.random() * 1.5; // some variety between sessions
+            }
+
+            async function loadPracticeWords(filter) {
+                const { data, error } = await practiceQuery(filter, 'id, vocabulary, synonyms, context, family, difficulty, favourite, last_practiced_date').limit(5000);
                 if (error || !data) return [];
-                // Fisher-Yates shuffle, then up to 30 words
-                const arr = [...data];
-                for (let i = arr.length - 1; i > 0; i--) {
-                    const j = Math.floor(Math.random() * (i + 1));
-                    [arr[i], arr[j]] = [arr[j], arr[i]];
+                let arr = [...data];
+                if (filter === 'smart') {
+                    arr = arr.map(w => ({ w, sc: smartScore(w) })).sort((a, b) => b.sc - a.sc).map(x => x.w);
+                } else {
+                    for (let i = arr.length - 1; i > 0; i--) {
+                        const j = Math.floor(Math.random() * (i + 1));
+                        [arr[i], arr[j]] = [arr[j], arr[i]];
+                    }
                 }
-                return arr.slice(0, 30);
+                return arr.slice(0, liveSessionSize);
+            }
+
+            // 🆕 V15.21: practising a word (any result except "not used") updates its last practice date
+            function markPractised(ids) {
+                if (!supabase || !ids.length) return;
+                supabase.from('vocabulary_v4').update({ last_practiced_date: new Date().toISOString() }).in('id', ids)
+                    .then(({ error }) => { if (error) console.warn('[Talk] last_practiced_date update failed', error); });
             }
 
             async function startLiveSession(filter) {
@@ -882,6 +920,7 @@ WRITTEN CHAT RULES:
                 const order = { correct: 0, incorrect: 1, revealed: 2, not_used: 3 };
                 rows.sort((a, b) => order[a.verdict] - order[b.verdict]);
                 setLiveEval({ loading: false, rows, error: '' });
+                markPractised(rows.filter(r => r.verdict !== 'not_used').map(r => r.id));
             }
 
             async function runLiveEvaluation(transcript, words) {
@@ -964,6 +1003,7 @@ WRITTEN CHAT RULES:
                 const order = { correct: 0, understood: 1, guessed: 2, incorrect: 3, unverified: 4, not_used: 5 };
                 rows.sort((a, b) => order[a.verdict] - order[b.verdict]);
                 setLiveEval({ loading: false, rows, error: judgeError, transcript });
+                markPractised(rows.filter(r => r.verdict !== 'not_used').map(r => r.id));
                 if (rows.some(r => r.verdict === 'correct')) celebrate('big');
                 else if (rows.some(r => ['understood', 'guessed'].includes(r.verdict))) celebrate('small');
             }
@@ -1616,18 +1656,12 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             // 🆕 V15.08: how many words each selection contains
             useEffect(() => {
                 if (!showLiveModal || !supabase) return;
-                const base = () => supabase.from('vocabulary_v4').select('id', { count: 'exact', head: true }).is('deleted_at', null);
-                const queries = {
-                    top_favourites: base().eq('favourite', 2),
-                    favourites: base().in('favourite', [1, 2]),
-                    passive: base().eq('difficulty', 'Passive'),
-                    emerging: base().eq('difficulty', 'Emerging'),
-                    all: base()
-                };
+                const keys = ['smart', 'current', 'top_favourites', 'favourites', 'passive', 'emerging', 'all'];
+                const queries = Object.fromEntries(keys.map(k => [k, practiceQuery(k, 'id', { count: 'exact', head: true })]));
                 Promise.all(Object.entries(queries).map(async ([k, q]) => [k, (await q).count]))
                     .then(entries => setLiveCounts(Object.fromEntries(entries)))
                     .catch(() => {});
-            }, [showLiveModal]);
+            }, [showLiveModal, search, familyFilter, difficultyFilter, favouriteLevel]);
             // 🆕 V15.08: words the learner has already used in this chat (code-based, same as the summary)
             const livePracticed = useMemo(() => {
                 const words = liveWordsRef.current || [];
@@ -7096,7 +7130,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.20</span>
+                                        English Booster <span className="version-text">v15.21</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -12373,6 +12407,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         </div>
                                         <p className="text-slate-400 text-sm mb-1">Choose which words to practise, then start.{liveMode === 'voice' ? ' Headphones help: they stop the tutor hearing itself.' : ''}</p>
                                         {[
+                                            { key: 'smart',          label: '🧠 Smart selection', desc: 'Emerging first, not practised lately' },
+                                            { key: 'current',        label: '🔎 Current list filters', desc: 'Same filters as your word list' },
                                             { key: 'top_favourites', label: '⭐⭐ Top Favourites', desc: 'Level-2 favourites' },
                                             { key: 'favourites',     label: '⭐ All Favourites',  desc: 'Level 1 and 2' },
                                             { key: 'passive',        label: '🌱 Passive',          desc: 'Words you recognise' },
@@ -12381,14 +12417,21 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         ].map(opt => (
                                             <button
                                                 key={opt.key}
-                                                onClick={() => setLiveFilter(opt.key)}
+                                                onClick={() => { setLiveFilter(opt.key); localStorage.setItem('live_filter', opt.key); }}
                                                 className={`p-3 rounded-xl text-left transition-all border flex items-center gap-3 ${liveFilter === opt.key ? 'bg-teal-600/30 border-teal-500 text-teal-300' : 'border-slate-700 text-slate-300 hover:border-slate-500'}`}
                                             >
                                                 <span className="font-bold text-sm flex-1">{opt.label}</span>
                                                 <span className="text-xs text-slate-500">{opt.desc}</span>
-                                                <span className="text-xs font-black text-teal-300 w-16 text-right">{liveCounts[opt.key] == null ? '…' : liveCounts[opt.key] > 30 ? `30 / ${liveCounts[opt.key]}` : liveCounts[opt.key]}</span>
+                                                <span className="text-xs font-black text-teal-300 w-16 text-right">{liveCounts[opt.key] == null ? '…' : liveCounts[opt.key] > liveSessionSize ? `${liveSessionSize} / ${liveCounts[opt.key]}` : liveCounts[opt.key]}</span>
                                             </button>
                                         ))}
+                                        <div className="flex items-center gap-2 mt-1">
+                                            <span className="text-xs font-bold text-slate-400 whitespace-nowrap">Words per session</span>
+                                            {[5, 8, 10, 15, 30].map(n => (
+                                                <button key={n} onClick={() => { setLiveSessionSize(n); localStorage.setItem('live_session_size', String(n)); }}
+                                                    className={`flex-1 py-2 rounded-lg text-sm font-black ${liveSessionSize === n ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-400'}`}>{n}</button>
+                                            ))}
+                                        </div>
                                         <button
                                             onClick={() => startLiveSession(liveFilter)}
                                             className="mt-2 w-full py-4 bg-teal-600 hover:bg-teal-500 text-white font-black rounded-2xl text-lg uppercase tracking-wide transition-all hover:scale-[1.02]"
