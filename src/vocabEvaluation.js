@@ -214,6 +214,7 @@ For EACH item decide:
 - "correct": the learner used it themselves in their own sentence, with the right meaning and acceptable grammar.
 - "guessed": the learner only said the word or expression as an answer (e.g. naming it after the tutor defined it), without using it in a sentence of their own.
 - "incorrect": wrong meaning, wrong form, or clearly wrong grammar around the item.
+- "unknown": the learner says they don't know the item, or asks what it means / asks you to explain it (e.g. "What does X mean?", "Can you describe X for me?", "I don't know X"). Saying the word to ask about it is NOT using it.
 - "not_used": the words appear only by coincidence and the learner was not actually using this item (e.g. "put the phone down off the table" is not "put off").
 
 Rules:
@@ -227,7 +228,13 @@ ITEMS:
 ${items}
 
 Return ONLY a JSON array, one object per item, in the same order:
-[{"vocabulary": "...", "verdict": "correct|guessed|incorrect|not_used", "quote": "...", "note": "..."}]`;
+[{"vocabulary": "...", "verdict": "correct|guessed|incorrect|unknown|not_used", "quote": "...", "note": "..."}]`;
+}
+
+const ASKING_RE = /\b(what does|what do|what is|what's|what are|meaning|mean\?|means\?|don'?t know|do not know|never heard|no idea|define|definition)\b|\b(describe|explain)\b[^.?!]{0,40}\b(for me|meaning|word|mean)\b/i;
+/** True when the sentence asks about a word instead of using it. */
+export function isAskingAbout(sentence) {
+    return ASKING_RE.test(sentence || '') && (/\?/.test(sentence) || /don'?t know|do not know|never heard|no idea/i.test(sentence));
 }
 
 /**
@@ -238,9 +245,13 @@ export function verifyJudgements(foundWords, judgements) {
     const list = Array.isArray(judgements) ? judgements : [];
     return foundWords.map(w => {
         const j = list.find(x => normaliseText(x?.vocabulary) === normaliseText(w.vocabulary));
-        const verdict = j && ['correct', 'guessed', 'incorrect', 'not_used'].includes(j.verdict) ? j.verdict : null;
+        const verdict = j && ['correct', 'guessed', 'incorrect', 'unknown', 'not_used'].includes(j.verdict) ? j.verdict : null;
         const quote = normaliseText(j?.quote);
         const quoteIsReal = !!quote && w.sentences.some(s => normaliseText(s).includes(quote) || quote.includes(normaliseText(s)));
+        // V16.1: asking what a word means is not using it, whatever the AI said
+        if (w.sentences.every(isAskingAbout)) {
+            return { ...w, verdict: 'unknown', quote: w.sentences[0], note: 'You asked about this word, so it counts as not known yet.' };
+        }
         if (!verdict || !quoteIsReal) {
             return { ...w, verdict: 'unverified', quote: w.sentences[0], note: 'The AI judgement could not be checked against what you said, so no change is proposed.' };
         }
@@ -255,6 +266,7 @@ export function proposeDifficulty(current, verdict) {
     if (verdict === 'correct') return DIFFICULTY_ORDER[Math.min(base + 1, 2)];
     if (verdict === 'guessed') return base === 0 ? 'Emerging' : DIFFICULTY_ORDER[base];
     if (verdict === 'incorrect') return DIFFICULTY_ORDER[Math.max(base - 1, 0)];
+    if (verdict === 'unknown') return current || 'Passive'; // V16.1
     if (verdict === 'understood') return base === 0 ? 'Emerging' : DIFFICULTY_ORDER[base]; // V15.18: never jumps to Active
     return current || null; // not_used / unverified: unchanged
 }

@@ -790,7 +790,7 @@ WRITTEN CHAT RULES:
                 card.result = { type, note, from, to };
                 commitCards(cards);
                 // 🆕 V15.19: visible feedback for right AND wrong answers
-                const levelSub = to && to !== from ? `${from || '—'} → ${to} ${levelArrow(from, to)}` : (from ? `${from} =` : '');
+                const levelSub = to && to !== from ? `${from || 'New'} → ${to} ${levelArrow(from, to)}` : (from ? `${from} =` : '');
                 if (type === 'correct') { celebrate(card.hints.length === 0 ? 'big' : 'small'); wordFx(card.word.vocabulary, true, levelSub); }
                 else wordFx(card.word.vocabulary, false, levelSub);
             }
@@ -959,6 +959,7 @@ WRITTEN CHAT RULES:
                     correct: { kind: hintsUsed > 0 ? 'recall' : 'produce', success: true },
                     incorrect: { kind: 'produce', success: false },
                     understood: { kind: 'recognize', success: true },
+                    unknown: { kind: 'recognize', success: false }, // 🆕 V16.1: asked what it means
                     guessed: { kind: 'recall', success: true },
                     revealed: { kind: 'recall', success: false }
                 }[verdict] || null;
@@ -1071,7 +1072,7 @@ WRITTEN CHAT RULES:
                         evidence: ev, word: w
                     };
                 });
-                const order = { correct: 0, understood: 1, guessed: 2, incorrect: 3, unverified: 4, not_used: 5 };
+                const order = { correct: 0, understood: 1, guessed: 2, incorrect: 3, unknown: 4, unverified: 5, not_used: 6 };
                 rows.sort((a, b) => order[a.verdict] - order[b.verdict]);
                 setLiveEval({ loading: false, rows, error: judgeError, transcript });
                 markPractised(rows.filter(r => r.verdict !== 'not_used').map(r => r.id));
@@ -7271,7 +7272,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v16.0</span>
+                                        English Booster <span className="version-text">v16.1</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -12494,6 +12495,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             incorrect:  ['❌ Used incorrectly', 'text-red-300 border-red-500/40 bg-red-900/20'],
                                                             guessed:    ['💡 Recognised (no sentence)', 'text-yellow-300 border-yellow-500/40 bg-yellow-900/20'],
                                                             understood: ['💡 Understood', 'text-sky-300 border-sky-500/40 bg-sky-900/20'],
+                                                            unknown:    ["❓ Didn't know it", 'text-orange-300 border-orange-500/40 bg-orange-900/20'],
                                                             revealed:   ['❌ Failed (solution shown)', 'text-red-300 border-red-500/40 bg-red-900/20'],
                                                             unverified: ['❔ Unverified', 'text-orange-300 border-orange-500/40 bg-orange-900/20'],
                                                             not_used:   ['Not used', 'text-slate-500 border-slate-700 bg-slate-800/40']
@@ -12509,7 +12511,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                                 {r.note && <div className="text-xs text-slate-400 mt-1">{r.note}</div>}
                                                                 {changeable && (
                                                                     <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
-                                                                        <span className="text-slate-500">{r.current || '—'} →</span>
+                                                                        <span className="text-slate-500">{r.current || 'New'} →</span>
                                                                         {memoryState === 'ready' ? <span className="font-black text-white">{r.proposed || '—'} {r.evidence ? `· ${EVIDENCE[r.evidence.kind].label}${r.evidence.success ? '' : ' (failed)'}` : ''}</span> : <select
                                                                             value={r.proposed || ''}
                                                                             disabled={liveEval.saving || liveEval.saved !== undefined}
@@ -12660,7 +12662,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             {liveMode === 'text' ? (() => {
                                                 const current = liveCards[liveCards.length - 1];
                                                 const icon = r => r.type === 'correct' ? '✅' : '❌';
-                                                const levelText = r => r.to && r.to !== r.from ? `${r.from || '—'} → ${r.to} ${levelArrow(r.from, r.to)}` : `${r.from || '—'} =`;
+                                                const levelText = r => r.to && r.to !== r.from ? `${r.from || 'New'} → ${r.to} ${levelArrow(r.from, r.to)}` : `${r.from || 'New'} =`;
                                                 return (
                                                     <>
                                                         {liveCards.length > 1 && (
