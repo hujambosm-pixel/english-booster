@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V15.05
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
+import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, MEMORY_SQL, EVIDENCE } from './memory.js' // 🆕 V16.0
 import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty, findUnderstandingPairs, buildUnderstoodPrompt, verifyUnderstood, highlightSegments } from './vocabEvaluation.js' // 🆕 V15.05
 
         const FAMILIES = ["Noun", "Adjective", "Adverb", "Verb", "Phrasal Verb", "Preposition", "Idiom", "Chunk"];
@@ -76,6 +77,40 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
                 ], { duration: 1800 + Math.random() * 1000, easing: 'cubic-bezier(.15,.7,.3,1)' });
                 anim.onfinish = () => el.remove();
             }
+        }
+
+        // 🆕 V16.0: AI usage meter. Groq sends what is left in its response headers; we also count
+        // calls locally per Pacific day (Groq and Gemini daily quotas reset at midnight Pacific time).
+        const pacificDay = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' });
+        function readGroqUsage() {
+            try {
+                const u = JSON.parse(localStorage.getItem('groq_usage') || '{}');
+                return u.day === pacificDay() ? u : { day: pacificDay(), chat: { used: 0 }, tts: { used: 0 } };
+            } catch (e) { return { day: pacificDay(), chat: { used: 0 }, tts: { used: 0 } }; }
+        }
+        if (typeof window !== 'undefined' && !window.__groqMeter) {
+            window.__groqMeter = true;
+            const origFetch = window.fetch.bind(window);
+            window.fetch = async (...args) => {
+                const res = await origFetch(...args);
+                try {
+                    const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+                    if (url.includes('api.groq.com') && (url.includes('/chat/completions') || url.includes('/audio/speech'))) {
+                        const kind = url.includes('/audio/speech') ? 'tts' : 'chat';
+                        const u = readGroqUsage();
+                        const entry = u[kind] || { used: 0 };
+                        if (res.ok) entry.used = (entry.used || 0) + 1;
+                        const rem = res.headers.get('x-ratelimit-remaining-requests');
+                        const lim = res.headers.get('x-ratelimit-limit-requests');
+                        if (rem != null && lim != null) { entry.remaining = Number(rem); entry.limit = Number(lim); }
+                        if (res.status === 429) entry.limited = Date.now();
+                        u[kind] = entry;
+                        localStorage.setItem('groq_usage', JSON.stringify(u));
+                        window.dispatchEvent(new Event('groq-usage'));
+                    }
+                } catch (e) { /* the meter must never break a request */ }
+                return res;
+            };
         }
 
         // 🆕 V15.19: big word banner — green and rising when right, red and sinking when wrong
@@ -213,6 +248,17 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             const liveSessionRef = useRef(null);
             const [voiceTestBusy, setVoiceTestBusy] = useState(false); // 🆕 V15.13
             const [livePaused, setLivePaused] = useState(false); // 🆕 V15.16
+            // 🆕 V16.0: memory system — 'checking' | 'missing' (SQL not run yet) | 'ready'
+            const [memoryState, setMemoryState] = useState('checking');
+            const [memoryMigrated, setMemoryMigrated] = useState(null);
+            const [showLearningInfo, setShowLearningInfo] = useState(false);
+            const [groqUsage, setGroqUsage] = useState(readGroqUsage);
+            useEffect(() => {
+                const onUsage = () => setGroqUsage(readGroqUsage());
+                window.addEventListener('groq-usage', onUsage);
+                return () => window.removeEventListener('groq-usage', onUsage);
+            }, []);
+            const MEMORY_COLUMNS = 'rec_stability, rec_due, prod_stability, prod_due, lapses, spontaneous_count, talk_count';
             const [liveToast, setLiveToast] = useState(''); // 🆕 V15.18
             const liveSeenRef = useRef(new Set());
             const [liveMode, setLiveMode] = useState(localStorage.getItem('live_mode') || 'voice'); // 🆕 V15.06: voice | text
@@ -486,7 +532,9 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
                 else if (filter === 'emerging') query = query.eq('difficulty', 'Emerging');
                 else if (filter === 'current') query = applyListFilters(query);
                 // smart: words still to be activated — favourites, Passive or Emerging, never Active (already learnt)
-                else if (filter === 'smart') query = query.or('favourite.in.(1,2),difficulty.in.(Passive,Emerging)').or('difficulty.is.null,difficulty.neq.Active');
+                else if (filter === 'smart') query = memoryState === 'ready'
+                    ? query.or('favourite.in.(1,2),difficulty.in.(Passive,Emerging,Active),rec_stability.not.is.null,prod_stability.not.is.null')
+                    : query.or('favourite.in.(1,2),difficulty.in.(Passive,Emerging)').or('difficulty.is.null,difficulty.neq.Active');
                 return query;
             }
 
@@ -500,11 +548,14 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             }
 
             async function loadPracticeWords(filter) {
-                const { data, error } = await practiceQuery(filter, 'id, vocabulary, synonyms, context, family, difficulty, favourite, last_practiced_date').limit(5000);
+                const cols = 'id, vocabulary, synonyms, context, family, difficulty, favourite, last_practiced_date' + (memoryState === 'ready' ? ', ' + MEMORY_COLUMNS : '');
+                const { data, error } = await practiceQuery(filter, cols).limit(5000);
                 if (error || !data) return [];
                 let arr = [...data];
                 if (filter === 'smart') {
-                    arr = arr.map(w => ({ w, sc: smartScore(w) })).sort((a, b) => b.sc - a.sc).map(x => x.w);
+                    // 🆕 V16.0: with the memory system, the words that are due come first (Active ones included)
+                    const score = memoryState === 'ready' ? practicePriority : smartScore;
+                    arr = arr.map(w => ({ w, sc: score(w) })).sort((a, b) => b.sc - a.sc).map(x => x.w);
                 } else {
                     for (let i = arr.length - 1; i > 0; i--) {
                         const j = Math.floor(Math.random() * (i + 1));
@@ -516,7 +567,7 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
 
             // 🆕 V15.21: practising a word (any result except "not used") updates its last practice date
             function markPractised(ids) {
-                if (!supabase || !ids.length) return;
+                if (!supabase || !ids.length || memoryState === 'ready') return; // memory system dates practice itself
                 supabase.from('vocabulary_v4').update({ last_practiced_date: new Date().toISOString() }).in('id', ids)
                     .then(({ error }) => { if (error) console.warn('[Talk] last_practiced_date update failed', error); });
             }
@@ -735,7 +786,7 @@ WRITTEN CHAT RULES:
 
             function finishCard(cards, card, type, note) {
                 const from = card.word.difficulty || null;
-                const to = writingLevel(from, type, card.hints.length);
+                const to = memoryState === 'ready' ? previewLevel(card.word, talkEvidence(type, card.hints.length)) : writingLevel(from, type, card.hints.length);
                 card.result = { type, note, from, to };
                 commitCards(cards);
                 // 🆕 V15.19: visible feedback for right AND wrong answers
@@ -902,6 +953,21 @@ WRITTEN CHAT RULES:
                 setLiveTranscript([]);
             }
 
+            // 🆕 V16.0: what each Talk result proves, for the memory system
+            function talkEvidence(verdict, hintsUsed = 0) {
+                return {
+                    correct: { kind: hintsUsed > 0 ? 'recall' : 'produce', success: true },
+                    incorrect: { kind: 'produce', success: false },
+                    understood: { kind: 'recognize', success: true },
+                    guessed: { kind: 'recall', success: true },
+                    revealed: { kind: 'recall', success: false }
+                }[verdict] || null;
+            }
+            function previewLevel(word, ev) {
+                if (!ev) return word.difficulty || null;
+                return applyEvidence(word, ev.kind, ev.success).difficulty;
+            }
+
             // 🆕 V15.14: writing chat summary = the result of each word card (no AI re-judging)
             function buildTextEvaluation(cards, words) {
                 const byId = new Map(cards.filter(c => c.result).map(c => [c.word.id, c]));
@@ -910,11 +976,14 @@ WRITTEN CHAT RULES:
                     if (!c) return { id: w.id, vocabulary: w.vocabulary, current: w.difficulty || null, verdict: 'not_used', quote: '', note: '', proposed: w.difficulty || null, apply: false };
                     const r = c.result;
                     const lastUser = [...c.messages].reverse().find(m => m.role === 'user');
+                    const ev = talkEvidence(r.type, c.hints.length);
                     return {
                         id: w.id, vocabulary: w.vocabulary, current: r.from, verdict: r.type,
                         quote: r.type === 'revealed' ? '' : (lastUser ? lastUser.text : ''),
                         note: (c.hints.length ? `${c.hints.length} hint${c.hints.length > 1 ? 's' : ''} used. ` : '') + (r.note || ''),
-                        proposed: r.to, apply: !!r.to && r.to !== r.from
+                        proposed: memoryState === 'ready' ? previewLevel(w, ev) : r.to,
+                        apply: memoryState === 'ready' ? !!ev : (!!r.to && r.to !== r.from),
+                        evidence: ev, word: w
                     };
                 });
                 const order = { correct: 0, incorrect: 1, revealed: 2, not_used: 3 };
@@ -987,7 +1056,8 @@ WRITTEN CHAT RULES:
                 const rows = words.map(w => {
                     const j = judgedById.get(w.id);
                     const verdict = j ? j.verdict : 'not_used';
-                    const proposed = proposeDifficulty(w.difficulty, verdict);
+                    const ev = talkEvidence(verdict);
+                    const proposed = memoryState === 'ready' ? previewLevel(w, ev) : proposeDifficulty(w.difficulty, verdict);
                     return {
                         id: w.id,
                         vocabulary: w.vocabulary,
@@ -996,8 +1066,9 @@ WRITTEN CHAT RULES:
                         quote: j ? j.quote : '',
                         note: j ? j.note : '',
                         proposed,
-                        // pre-ticked only when the level actually changes
-                        apply: !!proposed && proposed !== (w.difficulty || null)
+                        // pre-ticked only when the level actually changes (memory system: whenever there is evidence)
+                        apply: memoryState === 'ready' ? !!ev : (!!proposed && proposed !== (w.difficulty || null)),
+                        evidence: ev, word: w
                     };
                 });
                 const order = { correct: 0, understood: 1, guessed: 2, incorrect: 3, unverified: 4, not_used: 5 };
@@ -1010,6 +1081,18 @@ WRITTEN CHAT RULES:
 
             async function applyLiveEvaluation() {
                 if (!liveEval || !supabase) return;
+                // 🆕 V16.0: memory system — each result is saved as evidence; the level follows from it
+                if (memoryState === 'ready') {
+                    const items = liveEval.rows.filter(r => r.apply && r.evidence);
+                    setLiveEval(prev => ({ ...prev, saving: true }));
+                    let ok = 0;
+                    for (const r of items) {
+                        const res = await recordEvidence(r.word || { id: r.id }, r.evidence.kind, r.evidence.success, cur => ({ talk_count: (Number(cur.talk_count) || 0) + 1 }));
+                        if (res) ok++;
+                    }
+                    setLiveEval(prev => ({ ...prev, saving: false, saved: ok, failed: items.length - ok }));
+                    return;
+                }
                 const changes = liveEval.rows.filter(r => r.apply && r.proposed && r.proposed !== r.current);
                 setLiveEval(prev => ({ ...prev, saving: true }));
                 let failed = 0;
@@ -1653,6 +1736,50 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const voiceRunningRef = useRef(false);
             const voiceRecognitionRef = useRef(null);
             const voiceScrollRef = useRef(null);
+            // 🆕 V16.0: detect the memory columns and move words that only have the old level into the system
+            useEffect(() => {
+                if (!supabase) return;
+                let cancelled = false;
+                (async () => {
+                    const probe = await supabase.from('vocabulary_v4').select('id, rec_stability').limit(1);
+                    if (cancelled) return;
+                    // 42703 = column does not exist → the SQL hasn't been run yet
+                    if (probe.error) { setMemoryState(probe.error.code === '42703' || /rec_stability/.test(probe.error.message || '') ? 'missing' : 'checking'); return; }
+                    setMemoryState('ready');
+                    const { data } = await supabase.from('vocabulary_v4')
+                        .select('id, difficulty, last_practiced_date')
+                        .in('difficulty', ['Passive', 'Emerging', 'Active'])
+                        .is('rec_stability', null).is('prod_stability', null).limit(5000);
+                    let done = 0;
+                    for (const w of data || []) {
+                        const init = initFromLegacy(w);
+                        if (!init) continue;
+                        const { error } = await supabase.from('vocabulary_v4').update(init).eq('id', w.id);
+                        if (!error) done++;
+                    }
+                    if (!cancelled && done) { setMemoryMigrated(done); console.log(`[Memory] ${done} words moved to the memory system`); }
+                })();
+                return () => { cancelled = true; };
+            }, [supabase]);
+
+            // 🆕 V16.0: the one place where exercises report what happened. The level is derived here.
+            async function recordEvidence(word, kind, success, extra) {
+                if (memoryState !== 'ready' || !supabase || !word || !word.id) return null;
+                try {
+                    const { data } = await supabase.from('vocabulary_v4')
+                        .select(`id, difficulty, last_practiced_date, ${MEMORY_COLUMNS}`).eq('id', word.id).single();
+                    const current = data || word;
+                    const patch = { ...applyEvidence(current, kind, success), ...(extra ? extra(current) : {}) };
+                    const { error } = await supabase.from('vocabulary_v4').update(patch).eq('id', word.id);
+                    if (error) { console.warn('[Memory] update failed', error); return null; }
+                    setWords(prev => prev.map(w => w.id === word.id ? { ...w, ...patch } : w));
+                    return patch;
+                } catch (e) {
+                    console.warn('[Memory] evidence not saved', e);
+                    return null;
+                }
+            }
+
             // 🆕 V15.08: how many words each selection contains
             useEffect(() => {
                 if (!showLiveModal || !supabase) return;
@@ -2056,6 +2183,10 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                                     last_practiced_date: new Date().toISOString()
                                 })
                                 .eq('id', currentTranslationWord.id);
+                            // 🆕 V16.0: a C1/C2 translation proves production; B1 is a failed attempt; B2 is neutral
+                            const tg = translationAIResult?.grade;
+                            if (tg === 'C1' || tg === 'C2') await recordEvidence(currentTranslationWord, 'produce', true);
+                            else if (tg === 'B1') await recordEvidence(currentTranslationWord, 'produce', false);
                         } catch (error) {
                             console.error('Error saving difficulty:', error);
                         }
@@ -3687,7 +3818,7 @@ Return ONLY valid JSON, no explanation.` }],
             
             async function executeResetDifficulty() {
                 try {
-                    await supabase.from('vocabulary_v4').update({ difficulty: null }).is('deleted_at', null);
+                    await supabase.from('vocabulary_v4').update(memoryState === 'ready' ? { difficulty: null, rec_stability: null, rec_due: null, prod_stability: null, prod_due: null, lapses: 0, spontaneous_count: 0 } : { difficulty: null }).is('deleted_at', null);
                     alert('✅ Difficulty reset!');
                     loadStats();
                     fetchWords(0, true);
@@ -3837,6 +3968,7 @@ Return ONLY valid JSON, no explanation.` }],
                             last_practiced_date: new Date().toISOString()
                         })
                         .eq('id', currentWord.id);
+                    await recordEvidence(currentWord, 'recognize', difficulty !== 'Passive'); // 🆕 V16.0
                     
                     // Update local state
                     const newFlashcards = [...flashcardWords];
@@ -4561,6 +4693,11 @@ Return ONLY the JSON object.`;
                         ], 4000)
                     });
                     setWritingFeedback(feedback);
+                    // 🆕 V16.0: every target word found in the paragraph counts as produced
+                    for (const w of writingWords) {
+                        const m = buildMatcher(w.vocabulary);
+                        if (m && m.test(normaliseText(writingText))) recordEvidence(w, 'produce', true);
+                    }
                 } catch (error) {
                     console.error('Writing evaluation error:', error);
                     alert(`❌ Error evaluating writing.\n\n${error.message}`);
@@ -7123,6 +7260,10 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                 }`}
                             >
                                 {geminiQuota.exhausted ? '⚡ Groq' : '✨ Gemini'}
+                                {/* 🆕 V16.0: what is left today, read from the calls already made (no extra requests) */}
+                                <span className="font-bold opacity-80">· ✨ {aiDailyCounts.gemini}/20</span>
+                                <span className="font-bold opacity-80">· ⚡ {groqUsage.chat && groqUsage.chat.remaining != null ? `${groqUsage.chat.remaining} left` : `${(groqUsage.chat && groqUsage.chat.used) || 0} used`}</span>
+                                <span className={`font-bold ${groqUsage.tts && ((groqUsage.tts.remaining != null ? groqUsage.tts.remaining : 100 - (groqUsage.tts.used || 0)) < 20) ? 'text-orange-300' : 'opacity-80'}`}>· 🔊 {groqUsage.tts && groqUsage.tts.remaining != null ? groqUsage.tts.remaining : Math.max(0, 100 - ((groqUsage.tts && groqUsage.tts.used) || 0))} left</span>
                             </button>
                         </div>
 
@@ -7130,7 +7271,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v15.21</span>
+                                        English Booster <span className="version-text">v16.0</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -7615,6 +7756,23 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             </div>
                                         )}
                                     </div>
+                                    {/* 🆕 V16.0: memory system status */}
+                                    <div className="p-4 rounded-2xl border border-teal-500/30 bg-teal-900/10">
+                                        <div className="flex items-center justify-between gap-3">
+                                            <label className="text-[10px] uppercase font-black text-slate-400 tracking-widest">🧠 Memory system</label>
+                                            <button type="button" onClick={() => setShowLearningInfo(true)} className="px-3 py-1.5 text-xs font-bold rounded-lg bg-slate-800 border border-white/10 text-teal-300 hover:text-white">ℹ️ How your learning works</button>
+                                        </div>
+                                        {memoryState === 'ready' && <p className="text-xs text-green-400 mt-2">✓ Active — every exercise updates your memory and levels.{memoryMigrated ? ` ${memoryMigrated} words moved from the old levels.` : ''}</p>}
+                                        {memoryState === 'checking' && <p className="text-xs text-slate-400 mt-2">Checking…</p>}
+                                        {memoryState === 'missing' && (
+                                            <div className="mt-2 space-y-2">
+                                                <p className="text-xs text-orange-300">Not set up yet. Run this once in Supabase → SQL Editor, then reload the app. It only adds columns: nothing existing is deleted.</p>
+                                                <pre className="text-[10px] p-3 rounded-xl bg-slate-900 text-slate-300 overflow-x-auto whitespace-pre-wrap">{MEMORY_SQL}</pre>
+                                                <button type="button" onClick={() => { navigator.clipboard && navigator.clipboard.writeText(MEMORY_SQL); }} className="px-3 py-1.5 text-xs font-bold rounded-lg bg-teal-700 text-white">📋 Copy SQL</button>
+                                            </div>
+                                        )}
+                                    </div>
+
                                     <div>
                                         <label className="text-[10px] uppercase font-black text-slate-500 mb-2 block tracking-widest">Magic Fill Prompt (use {'{word}'} placeholder)</label>
                                         <textarea 
@@ -10416,6 +10574,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         const w = selectionWords[selectionIndex];
                                                         await supabase.from('vocabulary_v4').update({ difficulty, selection_count: (w.selection_count||0)+1, selection_attempts_total: (w.selection_attempts_total||0)+totalAttempts, last_practiced_date: new Date().toISOString() }).eq('id', w.id);
                                                         selectionWords[selectionIndex] = { ...w, selection_count: (w.selection_count||0)+1, selection_attempts_total: (w.selection_attempts_total||0)+totalAttempts };
+                                                        await recordEvidence(w, 'recognize', totalAttempts <= 2); // 🆕 V16.0
                                                     } catch(e) { /* silent */ }
                                                     
                                                     // 🆕 V11.64: Only explain if there were wrong attempts
@@ -10702,7 +10861,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             });
                                                             setShowGuessworkAnswer(true);
                                                     // Save immediately so closing won't lose data
-                                                    try { const w = guessworkWords[guessworkIndex]; await supabase.from('vocabulary_v4').update({ difficulty: 'Active', guesswork_count: (w.guesswork_count||0)+1, last_practiced_date: new Date().toISOString() }).eq('id', w.id); guessworkWords[guessworkIndex] = { ...w, guesswork_count: (w.guesswork_count||0)+1 }; } catch(e) { /* silent */ }
+                                                    try { const w = guessworkWords[guessworkIndex]; await supabase.from('vocabulary_v4').update({ difficulty: 'Active', guesswork_count: (w.guesswork_count||0)+1, last_practiced_date: new Date().toISOString() }).eq('id', w.id); guessworkWords[guessworkIndex] = { ...w, guesswork_count: (w.guesswork_count||0)+1 }; await recordEvidence(w, 'recall', true); } catch(e) { /* silent */ }
                                                         } else {
                                                             // Not exact - validate with AI
                                                             const aiResult = await validateGuessworkWithAI(
@@ -10718,7 +10877,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                                 setGuessworkAttempts(prev => prev + 1);
                                                                 setShowGuessworkAnswer(true);
                                                     // Save immediately so closing won't lose data
-                                                    try { const w = guessworkWords[guessworkIndex]; await supabase.from('vocabulary_v4').update({ difficulty: finalScore, guesswork_count: (w.guesswork_count||0)+1, last_practiced_date: new Date().toISOString() }).eq('id', w.id); guessworkWords[guessworkIndex] = { ...w, guesswork_count: (w.guesswork_count||0)+1 }; } catch(e) { /* silent */ }
+                                                    try { const w = guessworkWords[guessworkIndex]; await supabase.from('vocabulary_v4').update({ difficulty: finalScore, guesswork_count: (w.guesswork_count||0)+1, last_practiced_date: new Date().toISOString() }).eq('id', w.id); guessworkWords[guessworkIndex] = { ...w, guesswork_count: (w.guesswork_count||0)+1 }; await recordEvidence(w, 'recall', true); } catch(e) { /* silent */ }
                                                             } else {
                                                                 // AI unavailable - show answer with fallback so save can proceed
                                                                 setGuessworkDifficulty('Passive');
@@ -10726,7 +10885,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                                 setGuessworkAttempts(prev => prev + 1);
                                                                 setShowGuessworkAnswer(true);
                                                     // Save immediately so closing won't lose data
-                                                    try { const w = guessworkWords[guessworkIndex]; await supabase.from('vocabulary_v4').update({ difficulty: 'Passive', guesswork_count: (w.guesswork_count||0)+1, last_practiced_date: new Date().toISOString() }).eq('id', w.id); guessworkWords[guessworkIndex] = { ...w, guesswork_count: (w.guesswork_count||0)+1 }; } catch(e) { /* silent */ }
+                                                    try { const w = guessworkWords[guessworkIndex]; await supabase.from('vocabulary_v4').update({ difficulty: 'Passive', guesswork_count: (w.guesswork_count||0)+1, last_practiced_date: new Date().toISOString() }).eq('id', w.id); guessworkWords[guessworkIndex] = { ...w, guesswork_count: (w.guesswork_count||0)+1 }; await recordEvidence(w, 'recall', false); } catch(e) { /* silent */ }
                                                             }
                                                         }
                                                     } else if (showGuessworkAnswer) {
@@ -10801,7 +10960,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         });
                                                         setShowGuessworkAnswer(true);
                                                     // Save immediately so closing won't lose data
-                                                    try { const w = guessworkWords[guessworkIndex]; await supabase.from('vocabulary_v4').update({ difficulty: 'Active', guesswork_count: (w.guesswork_count||0)+1, last_practiced_date: new Date().toISOString() }).eq('id', w.id); guessworkWords[guessworkIndex] = { ...w, guesswork_count: (w.guesswork_count||0)+1 }; } catch(e) { /* silent */ }
+                                                    try { const w = guessworkWords[guessworkIndex]; await supabase.from('vocabulary_v4').update({ difficulty: 'Active', guesswork_count: (w.guesswork_count||0)+1, last_practiced_date: new Date().toISOString() }).eq('id', w.id); guessworkWords[guessworkIndex] = { ...w, guesswork_count: (w.guesswork_count||0)+1 }; await recordEvidence(w, 'recall', true); } catch(e) { /* silent */ }
                                                     } else {
                                                         // Not exact - validate with AI
                                                         const aiResult = await validateGuessworkWithAI(
@@ -10817,7 +10976,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             setGuessworkAttempts(prev => prev + 1);
                                                             setShowGuessworkAnswer(true);
                                                     // Save immediately so closing won't lose data
-                                                    try { const w = guessworkWords[guessworkIndex]; await supabase.from('vocabulary_v4').update({ difficulty: finalScore2, guesswork_count: (w.guesswork_count||0)+1, last_practiced_date: new Date().toISOString() }).eq('id', w.id); guessworkWords[guessworkIndex] = { ...w, guesswork_count: (w.guesswork_count||0)+1 }; } catch(e) { /* silent */ }
+                                                    try { const w = guessworkWords[guessworkIndex]; await supabase.from('vocabulary_v4').update({ difficulty: finalScore2, guesswork_count: (w.guesswork_count||0)+1, last_practiced_date: new Date().toISOString() }).eq('id', w.id); guessworkWords[guessworkIndex] = { ...w, guesswork_count: (w.guesswork_count||0)+1 }; await recordEvidence(w, 'recall', true); } catch(e) { /* silent */ }
                                                         } else {
                                                             // AI unavailable - show answer with fallback so save can proceed
                                                             setGuessworkDifficulty('Passive');
@@ -10825,7 +10984,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             setGuessworkAttempts(prev => prev + 1);
                                                             setShowGuessworkAnswer(true);
                                                     // Save immediately so closing won't lose data
-                                                    try { const w = guessworkWords[guessworkIndex]; await supabase.from('vocabulary_v4').update({ difficulty: 'Passive', guesswork_count: (w.guesswork_count||0)+1, last_practiced_date: new Date().toISOString() }).eq('id', w.id); guessworkWords[guessworkIndex] = { ...w, guesswork_count: (w.guesswork_count||0)+1 }; } catch(e) { /* silent */ }
+                                                    try { const w = guessworkWords[guessworkIndex]; await supabase.from('vocabulary_v4').update({ difficulty: 'Passive', guesswork_count: (w.guesswork_count||0)+1, last_practiced_date: new Date().toISOString() }).eq('id', w.id); guessworkWords[guessworkIndex] = { ...w, guesswork_count: (w.guesswork_count||0)+1 }; await recordEvidence(w, 'recall', false); } catch(e) { /* silent */ }
                                                         }
                                                     }
                                                 }}
@@ -11453,6 +11612,10 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     last_practiced_date: new Date().toISOString()
                                 })
                                 .eq('id', currentTranslationWord.id);
+                            // 🆕 V16.0: a C1/C2 translation proves production; B1 is a failed attempt; B2 is neutral
+                            const tg = translationAIResult?.grade;
+                            if (tg === 'C1' || tg === 'C2') await recordEvidence(currentTranslationWord, 'produce', true);
+                            else if (tg === 'B1') await recordEvidence(currentTranslationWord, 'produce', false);
                                                     } catch (error) {
                                                         console.error('Error saving difficulty:', error);
                                                     }
@@ -12028,7 +12191,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                                 <button
                                                                     onClick={async (e) => {
                                                                         e.stopPropagation();
-                                                                        const { error } = await supabase.from('vocabulary_v4').update({ difficulty: null }).eq('id', word.id);
+                                                                        const { error } = await supabase.from('vocabulary_v4').update(memoryState === 'ready' ? { difficulty: null, rec_stability: null, rec_due: null, prod_stability: null, prod_due: null, lapses: 0, spontaneous_count: 0 } : { difficulty: null }).eq('id', word.id);
                                                                         if (error) { alert('Reset failed: ' + error.message); return; }
                                                                         setDrillDownWords(prev => prev.map(w => w.id === word.id ? {...w, difficulty: null} : w));
                                                                         setStatsData(prev => {
@@ -12347,7 +12510,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                                 {changeable && (
                                                                     <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
                                                                         <span className="text-slate-500">{r.current || '—'} →</span>
-                                                                        <select
+                                                                        {memoryState === 'ready' ? <span className="font-black text-white">{r.proposed || '—'} {r.evidence ? `· ${EVIDENCE[r.evidence.kind].label}${r.evidence.success ? '' : ' (failed)'}` : ''}</span> : <select
                                                                             value={r.proposed || ''}
                                                                             disabled={liveEval.saving || liveEval.saved !== undefined}
                                                                             onChange={e => {
@@ -12358,12 +12521,12 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                                         >
                                                                             <option value="">—</option>
                                                                             {DIFFICULTIES.map(d => <option key={d} value={d}>{d}</option>)}
-                                                                        </select>
+                                                                        </select>}
                                                                         <label className="flex items-center gap-1 text-slate-400 ml-auto">
                                                                             <input
                                                                                 type="checkbox"
                                                                                 checked={r.apply}
-                                                                                disabled={liveEval.saving || liveEval.saved !== undefined || !r.proposed || r.proposed === r.current}
+                                                                                disabled={liveEval.saving || liveEval.saved !== undefined || (memoryState === 'ready' ? !r.evidence : (!r.proposed || r.proposed === r.current))}
                                                                                 onChange={e => setLiveEval(prev => ({ ...prev, rows: prev.rows.map((x, i) => i === idx ? { ...x, apply: e.target.checked } : x) }))}
                                                                             />
                                                                             Apply
@@ -12398,33 +12561,46 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     </div>
                                 ) : liveStatus === 'idle' ? (
                                     /* ---------- word selection ---------- */
-                                    <div className="flex flex-col gap-3">
+                                    <div className="flex flex-col gap-2 sm:gap-3 overflow-y-auto flex-1 custom-scroll pr-1" style={{minHeight: 0}}>
                                         <div className="grid grid-cols-2 gap-2">
                                             {[['voice', '🎙️ Voice chat'], ['text', '⌨️ Writing chat']].map(([k, l]) => (
                                                 <button key={k} onClick={() => { setLiveMode(k); localStorage.setItem('live_mode', k); }}
                                                     className={`py-2 rounded-xl font-bold text-sm ${liveMode === k ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-400'}`}>{l}</button>
                                             ))}
                                         </div>
+                                        <button type="button" onClick={() => setShowLearningInfo(true)} className="self-end text-xs font-bold text-teal-300 hover:text-white">ℹ️ How your learning works</button>
                                         <p className="text-slate-400 text-sm mb-1">Choose which words to practise, then start.{liveMode === 'voice' ? ' Headphones help: they stop the tutor hearing itself.' : ''}</p>
                                         {[
-                                            { key: 'smart',          label: '🧠 Smart selection', desc: 'Emerging first, not practised lately' },
-                                            { key: 'current',        label: '🔎 Current list filters', desc: 'Same filters as your word list' },
-                                            { key: 'top_favourites', label: '⭐⭐ Top Favourites', desc: 'Level-2 favourites' },
-                                            { key: 'favourites',     label: '⭐ All Favourites',  desc: 'Level 1 and 2' },
-                                            { key: 'passive',        label: '🌱 Passive',          desc: 'Words you recognise' },
-                                            { key: 'emerging',       label: '📈 Emerging',         desc: "Words you're activating" },
-                                            { key: 'all',            label: '📚 All Words',        desc: 'Random selection' },
+                                            { key: 'smart',          label: '🧠 Smart selection', desc: 'Words to activate, oldest first',
+                                              info: 'Picks the words most worth practising now: Emerging first, then Passive and favourites, prioritising those you have never practised or not for a long time. Active (already learnt) words are left out. A little randomness keeps sessions varied.' },
+                                            { key: 'current',        label: '🔎 Current list filters', desc: 'Same filters as your list',
+                                              info: 'Uses exactly the filters you have set on the main word list (search text, family, difficulty, favourites), like the other exercises do. Words are picked at random from that list.' },
+                                            { key: 'top_favourites', label: '⭐⭐ Top Favourites', desc: 'Only ⭐⭐ words',
+                                              info: 'Only the words you marked with two stars (your most important favourites), picked at random.' },
+                                            { key: 'favourites',     label: '⭐ All Favourites',  desc: '⭐ and ⭐⭐ words',
+                                              info: 'Every favourite, whether marked with one star or two, picked at random.' },
+                                            { key: 'passive',        label: '🌱 Passive',          desc: 'Words you recognise',
+                                              info: 'Words you understand when you see or hear them, but do not use yet. Good for learning to produce them.' },
+                                            { key: 'emerging',       label: '📈 Emerging',         desc: "Words you're activating",
+                                              info: 'Words you have started to use but not fully mastered — the closest to becoming Active.' },
+                                            { key: 'all',            label: '📚 All Words',        desc: 'Random selection',
+                                              info: 'Any word from your whole vocabulary, picked at random.' },
                                         ].map(opt => (
                                             <button
                                                 key={opt.key}
                                                 onClick={() => { setLiveFilter(opt.key); localStorage.setItem('live_filter', opt.key); }}
-                                                className={`p-3 rounded-xl text-left transition-all border flex items-center gap-3 ${liveFilter === opt.key ? 'bg-teal-600/30 border-teal-500 text-teal-300' : 'border-slate-700 text-slate-300 hover:border-slate-500'}`}
+                                                title={opt.info}
+                                                className={`p-2.5 sm:p-3 rounded-xl text-left transition-all border flex items-center gap-3 ${liveFilter === opt.key ? 'bg-teal-600/30 border-teal-500 text-teal-300' : 'border-slate-700 text-slate-300 hover:border-slate-500'}`}
                                             >
                                                 <span className="font-bold text-sm flex-1">{opt.label}</span>
-                                                <span className="text-xs text-slate-500">{opt.desc}</span>
+                                                <span className="hidden sm:inline text-xs text-slate-500">{opt.desc}</span>
                                                 <span className="text-xs font-black text-teal-300 w-16 text-right">{liveCounts[opt.key] == null ? '…' : liveCounts[opt.key] > liveSessionSize ? `${liveSessionSize} / ${liveCounts[opt.key]}` : liveCounts[opt.key]}</span>
                                             </button>
                                         ))}
+                                        {(() => {
+                                            const info = { smart: 'Picks the words most worth practising now: Emerging first, then Passive and favourites, prioritising those never practised or not for a long time. Active (already learnt) words are left out.', current: 'Uses exactly the filters set on your main word list (search, family, difficulty, favourites), like the other exercises.', top_favourites: 'Only your ⭐⭐ words, at random.', favourites: 'All your favourites (⭐ and ⭐⭐), at random.', passive: 'Words you understand but do not use yet.', emerging: 'Words you have started to use — the closest to becoming Active.', all: 'Any word from your vocabulary, at random.' }[liveFilter];
+                                            return info ? <div className="text-xs text-teal-200/80 bg-teal-900/20 border border-teal-700/30 rounded-xl p-3">ℹ️ {info}</div> : null;
+                                        })()}
                                         <div className="flex items-center gap-2 mt-1">
                                             <span className="text-xs font-bold text-slate-400 whitespace-nowrap">Words per session</span>
                                             {[5, 8, 10, 15, 30].map(n => (
@@ -12579,6 +12755,51 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             </div>
                         </div>
                     )}
+                    {/* 🆕 V16.0: how the learning system works */}
+                    {showLearningInfo && (
+                        <div className="fixed inset-0 bg-black/90 z-[120] flex items-center justify-center p-2 sm:p-4" onClick={() => setShowLearningInfo(false)}>
+                            <div className="glass-card p-5 sm:p-8 rounded-3xl w-full max-w-2xl overflow-y-auto custom-scroll text-sm text-slate-300 space-y-4" style={{maxHeight: '94dvh'}} onClick={e => e.stopPropagation()}>
+                                <div className="flex justify-between items-center">
+                                    <h2 className="text-xl font-black main-gradient uppercase italic">🧠 How your learning works</h2>
+                                    <button onClick={() => setShowLearningInfo(false)} className="text-slate-400 hover:text-white text-3xl">&times;</button>
+                                </div>
+                                <p>Knowing a word has two sides, and the app measures both for every word:</p>
+                                <ul className="space-y-1 pl-4 list-disc">
+                                    <li><b className="text-white">Recognition</b> — you understand it when you read or hear it.</li>
+                                    <li><b className="text-white">Production</b> — it comes to you when you need it, in speech or writing. This is what the C1 exam rewards.</li>
+                                </ul>
+                                <p>Each side has a <b className="text-white">memory strength</b> in days: roughly how long you will remember the word without practice. When that time is up, the word is <b className="text-white">due</b> and comes back in your practice — just before you would forget it. This is <b className="text-white">spaced repetition</b>, the method used by Anki (FSRS).</p>
+                                <div>
+                                    <p className="font-black text-white mb-1">Every exercise adds evidence</p>
+                                    <table className="w-full text-xs">
+                                        <tbody>
+                                            <tr><td className="py-1 pr-2">👀 Recognised</td><td className="text-slate-400">Flashcards, Selection, understanding the tutor in Talk</td><td className="text-right">small boost</td></tr>
+                                            <tr><td className="py-1 pr-2">🧩 Recalled</td><td className="text-slate-400">Guesswork, writing chat with hints</td><td className="text-right">medium</td></tr>
+                                            <tr><td className="py-1 pr-2">✍️ Used in a sentence</td><td className="text-slate-400">Writing, Translation (C1/C2), Talk</td><td className="text-right">big</td></tr>
+                                            <tr><td className="py-1 pr-2">🌟 Used spontaneously</td><td className="text-slate-400">Using it without being asked</td><td className="text-right">biggest</td></tr>
+                                        </tbody>
+                                    </table>
+                                    <p className="text-xs text-slate-400 mt-1">Producing a word also proves you recognise it. A mistake lowers that side's strength (to about a third), so the word comes back soon.</p>
+                                </div>
+                                <div>
+                                    <p className="font-black text-white mb-1">Your levels are calculated, not set</p>
+                                    <ul className="space-y-1 pl-4 list-disc text-xs">
+                                        <li><b className="text-white">Passive</b> — you recognise it, but production hasn't started.</li>
+                                        <li><b className="text-white">Emerging</b> — production started (at least 2 days of memory).</li>
+                                        <li><b className="text-white">Active</b> — production memory of 3 weeks or more.</li>
+                                        <li><b className="text-white">🏆 Automatic</b> — Active and used spontaneously at least twice.</li>
+                                    </ul>
+                                    <p className="text-xs text-slate-400 mt-1">Active words still come back, just less often (weeks or months apart), so you don't lose them.</p>
+                                </div>
+                                <div>
+                                    <p className="font-black text-white mb-1">A typical journey</p>
+                                    <p className="text-xs">Recognised (2 days) → recalled (3) → used in a sentence (≈8) → used again a week later (≈23: <b className="text-white">Active</b>) → next review in about a month.</p>
+                                </div>
+                                <p className="text-xs text-slate-400">🧠 Smart selection in Talk to me picks words that are due first — production before recognition — then favourites you haven't started.</p>
+                            </div>
+                        </div>
+                    )}
+
                     {showTalkToMeModal && (
                         <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-4 backdrop-blur-md">
                             <div className="glass-card p-10 rounded-[2.5rem] w-full max-w-lg">
