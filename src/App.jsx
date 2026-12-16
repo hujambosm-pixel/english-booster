@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V15.05
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
-import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, MEMORY_SQL, EVIDENCE } from './memory.js' // 🆕 V16.0
+import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE } from './memory.js' // 🆕 V16.0
 import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty, findUnderstandingPairs, buildUnderstoodPrompt, verifyUnderstood, highlightSegments } from './vocabEvaluation.js' // 🆕 V15.05
 
         const FAMILIES = ["Noun", "Adjective", "Adverb", "Verb", "Phrasal Verb", "Preposition", "Idiom", "Chunk"];
@@ -145,6 +145,20 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
             el.animate(frames, { duration, easing: 'ease-in-out' }).onfinish = () => el.remove();
         }
 
+        // 🆕 V16.2: when a word comes back + strengths, shown next to its level in the word list
+        function MemoryChip({ w }) {
+            if (!w || !hasMemory(w)) return null;
+            const days = nextReviewInDays(w);
+            const auto = isAutomatic(w);
+            const label = days == null ? '' : days <= 0 ? 'due' : days < 1 ? 'today' : `${Math.round(days)}d`;
+            const tip = `Recognition: ${Math.round(Number(w.rec_stability) || 0)} days of memory\nProduction: ${Math.round(Number(w.prod_stability) || 0)} days of memory\n${days != null && days <= 0 ? 'Due for review now' : `Next review in ${label}`}${auto ? '\n🏆 Automatic: used spontaneously' : ''}`;
+            return (
+                <span title={tip} className={`text-[10px] font-black px-2 py-1 rounded border whitespace-nowrap ${days != null && days <= 0 ? 'border-orange-500/40 text-orange-300 bg-orange-900/20' : 'border-teal-500/30 text-teal-300'}`}>
+                    {auto ? '🏆 ' : ''}🔁 {label}
+                </span>
+            );
+        }
+
         // 🆕 V15.16: ↺ Default / 💾 Save as Default / ↺ Original for every editable prompt.
         // "Default" = your saved default if you have one, otherwise the original prompt.
         function PromptActions({ storageKey, factory, value, setValue }) {
@@ -259,6 +273,49 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
                 return () => window.removeEventListener('groq-usage', onUsage);
             }, []);
             const MEMORY_COLUMNS = 'rec_stability, rec_due, prod_stability, prod_due, lapses, spontaneous_count, talk_count';
+            // 🆕 V16.2: Today
+            const [showToday, setShowToday] = useState(false);
+            const [today, setToday] = useState(null); // { dueProd, dueRec, due: [...], forecast: [7], streak, week, automatic }
+            function readPracticeDays() { try { return JSON.parse(localStorage.getItem('practice_days') || '[]'); } catch (e) { return []; } }
+            function markPracticeDay() {
+                const d = new Date().toLocaleDateString('en-CA');
+                const days = readPracticeDays();
+                if (!days.includes(d)) { days.push(d); localStorage.setItem('practice_days', JSON.stringify(days.slice(-400))); }
+            }
+            async function loadToday() {
+                if (!supabase || memoryState !== 'ready') return;
+                const { data } = await supabase.from('vocabulary_v4')
+                    .select(`id, vocabulary, difficulty, favourite, last_practiced_date, ${MEMORY_COLUMNS}`)
+                    .is('deleted_at', null)
+                    .or('rec_stability.not.is.null,prod_stability.not.is.null').limit(5000);
+                const words = data || [];
+                const now = Date.now(), DAYMS = 86400000;
+                const dueProd = words.filter(w => w.prod_due && new Date(w.prod_due).getTime() <= now);
+                const dueRec = words.filter(w => w.rec_due && new Date(w.rec_due).getTime() <= now && !dueProd.includes(w));
+                const due = [...dueProd, ...dueRec].sort((a, b) => practicePriority(b) - practicePriority(a));
+                const forecast = Array.from({ length: 7 }, (_, i) => words.filter(w => {
+                    const d = nextReviewInDays(w, now);
+                    return d != null && d > i - (i === 0 ? 1e9 : 0) && d <= i + 1 && (i > 0 || true);
+                }).length);
+                // streak: consecutive days (ending today or yesterday) with practice
+                const days = new Set([...readPracticeDays(), ...words.filter(w => w.last_practiced_date).map(w => new Date(w.last_practiced_date).toLocaleDateString('en-CA'))]);
+                let streak = 0;
+                for (let i = days.has(new Date().toLocaleDateString('en-CA')) ? 0 : 1; i < 400; i++) {
+                    if (days.has(new Date(now - i * DAYMS).toLocaleDateString('en-CA'))) streak++; else break;
+                }
+                const week = words.filter(w => w.last_practiced_date && now - new Date(w.last_practiced_date).getTime() < 7 * DAYMS).length;
+                const automatic = words.filter(isAutomatic).length;
+                const levels = { Active: 0, Emerging: 0, Passive: 0 };
+                words.forEach(w => { if (levels[w.difficulty] != null) levels[w.difficulty]++; });
+                setToday({ dueProd: dueProd.length, dueRec: dueRec.length, due, forecast, streak, week, automatic, levels, total: words.length });
+            }
+            useEffect(() => { if (memoryState === 'ready') loadToday(); }, [memoryState]);
+            function openTalkWith(mode) {
+                setLiveMode(mode); localStorage.setItem('live_mode', mode);
+                setLiveFilter('smart'); localStorage.setItem('live_filter', 'smart');
+                setShowToday(false);
+                setShowLiveModal(true);
+            }
             const [liveToast, setLiveToast] = useState(''); // 🆕 V15.18
             const liveSeenRef = useRef(new Set());
             const [liveMode, setLiveMode] = useState(localStorage.getItem('live_mode') || 'voice'); // 🆕 V15.06: voice | text
@@ -1092,6 +1149,7 @@ WRITTEN CHAT RULES:
                         if (res) ok++;
                     }
                     setLiveEval(prev => ({ ...prev, saving: false, saved: ok, failed: items.length - ok }));
+                    loadToday(); // 🆕 V16.2
                     return;
                 }
                 const changes = liveEval.rows.filter(r => r.apply && r.proposed && r.proposed !== r.current);
@@ -1774,6 +1832,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                     const { error } = await supabase.from('vocabulary_v4').update(patch).eq('id', word.id);
                     if (error) { console.warn('[Memory] update failed', error); return null; }
                     setWords(prev => prev.map(w => w.id === word.id ? { ...w, ...patch } : w));
+                    markPracticeDay(); // 🆕 V16.2
                     return patch;
                 } catch (e) {
                     console.warn('[Memory] evidence not saved', e);
@@ -3591,7 +3650,8 @@ Return ONLY valid JSON, no explanation.` }],
                     const total = allWords.length;
                     const practiced = allWords.filter(w => 
                         w.flashcard_count > 0 || w.dictation_count > 0 || 
-                        w.selection_count > 0 || w.guesswork_count > 0 || w.translation_count > 0
+                        w.selection_count > 0 || w.guesswork_count > 0 || w.translation_count > 0 ||
+                        w.talk_count > 0 || hasMemory(w) // 🆕 V16.2: Talk to me, Writing and the memory system count too
                     ).length;
                     const pending = total - practiced;
                     const favourites = allWords.filter(w => w.favourite).length;
@@ -3663,6 +3723,17 @@ Return ONLY valid JSON, no explanation.` }],
                     const gwActive = guessworkSorted.filter(w => w.difficulty === 'Active').length;
                     const gwEmerging = guessworkSorted.filter(w => w.difficulty === 'Emerging').length;
                     const gwPassive = guessworkSorted.filter(w => w.difficulty === 'Passive').length;
+                    // 🆕 V16.2: Talk to me + memory overview
+                    const talkSorted = allWords.filter(w => w.talk_count > 0)
+                        .map(w => ({ id: w.id, word: w.vocabulary, difficulty: normDiff(w.difficulty), count: w.talk_count }))
+                        .sort((a, b) => (diffOrder[a.difficulty] ?? 3) - (diffOrder[b.difficulty] ?? 3));
+                    const nowMs = Date.now();
+                    const memoryOverview = {
+                        inMemory: allWords.filter(hasMemory).length,
+                        dueNow: allWords.filter(w => ['rec_due', 'prod_due'].some(k => w[k] && new Date(w[k]).getTime() <= nowMs)).length,
+                        dueWeek: allWords.filter(w => { const d = nextReviewInDays(w, nowMs); return d != null && d > 0 && d <= 7; }).length,
+                        automatic: allWords.filter(isAutomatic).length
+                    };
                     
                     setStatsData({
                         overview: { 
@@ -3675,9 +3746,11 @@ Return ONLY valid JSON, no explanation.` }],
                             dictation: { count: dictationPracticed.length, avgErrors: dictationAvgErrors, gradeC2: dictGradeC2, gradeC1: dictGradeC1, gradeB2: dictGradeB2, gradeB1: dictGradeB1 },
                             selection: { count: selectionPracticed.length, active: seActive, emerging: seEmerging, passive: sePassive },
                             guesswork: { count: guessworkPracticed, active: gwActive, emerging: gwEmerging, passive: gwPassive },
-                            translation: { count: translationPracticed.length, gradeC2, gradeC1, gradeB2, gradeB1 }
+                            translation: { count: translationPracticed.length, gradeC2, gradeC1, gradeB2, gradeB1 },
+                            talk: { count: talkSorted.length, active: talkSorted.filter(w => w.difficulty === 'Active').length, emerging: talkSorted.filter(w => w.difficulty === 'Emerging').length, passive: talkSorted.filter(w => w.difficulty === 'Passive').length }
                         },
-                        wordLists: { flashcard: flashcardSorted, dictation: dictationSorted, selection: selectionSorted, guesswork: guessworkSorted, translation: translationSorted }
+                        memory: memoryOverview,
+                        wordLists: { flashcard: flashcardSorted, dictation: dictationSorted, selection: selectionSorted, guesswork: guessworkSorted, translation: translationSorted, talk: talkSorted }
                     });
                 } catch (error) {
                     console.error('Stats error:', error);
@@ -7232,7 +7305,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             or resizes. Click opens the explainer modal. */}
                         {/* 🆕 V14.96: header corner cluster — review round-trip beside the AI status
                             badge, absolutely positioned so the filter row keeps its own space */}
-                        <div className="absolute top-2 right-3 lg:top-3 lg:right-5 z-40 flex items-center gap-1.5">
+                        <div className="absolute top-2 right-3 lg:top-3 lg:right-5 z-40 flex flex-wrap items-center justify-end gap-1.5 max-w-[calc(100%-1.5rem)]">
                             <button
                                 type="button"
                                 onClick={exportForReview}
@@ -7250,6 +7323,13 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             >
                                 📥 Import
                             </button>
+                            {memoryState === 'ready' && (
+                                <button type="button" onClick={() => { loadToday(); setShowToday(true); }}
+                                    title="Your practice for today"
+                                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[10px] lg:text-xs font-black whitespace-nowrap transition-colors ${today && today.due.length ? 'bg-orange-500/15 text-orange-300 border-orange-400/50 hover:bg-orange-500/25 animate-pulse' : 'bg-teal-500/15 text-teal-300 border-teal-400/50 hover:bg-teal-500/25'}`}>
+                                    📅 Today{today ? ` · ${today.due.length} due` : ''}{today && today.streak ? ` · 🔥${today.streak}` : ''}
+                                </button>
+                            )}
                             <button
                                 type="button"
                                 onClick={() => setShowGeminiInfo(true)}
@@ -7272,7 +7352,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v16.1</span>
+                                        English Booster <span className="version-text">v16.2</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -7490,7 +7570,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     {words.map(w => (
                                         <tr key={w.id} className="hover:bg-indigo-500/[0.03] transition-colors">
                                             <td className="p-5 pl-8 text-center"><button onClick={() => toggleFavourite(w.id, w.favourite || 0)} className="tooltip" data-tip="Toggle favourite"><i className={`fa-star ${w.favourite === 0 ? 'far star-off' : w.favourite === 1 ? 'fas fa-star-half-alt star-half' : 'fas star-on'} text-xl`}></i></button></td>
-                                            <td className="p-5"><span className="text-[10px] font-black px-2 py-1 rounded border border-indigo-500/20 text-indigo-300 uppercase">{w.difficulty || '—'}</span></td>
+                                            <td className="p-5"><div className="flex flex-wrap items-center gap-1"><span className="text-[10px] font-black px-2 py-1 rounded border border-indigo-500/20 text-indigo-300 uppercase">{w.difficulty || '—'}</span><MemoryChip w={w} /></div></td>
                                             <td 
                                                 className="p-5 font-black text-slate-100 text-lg cursor-pointer hover:text-indigo-400 transition-colors" 
                                                 onClick={() => speakText(w.vocabulary, 1.0)}
@@ -7571,6 +7651,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 <span className="text-[10px] font-black px-3 py-1 rounded border border-indigo-500/20 text-indigo-300 uppercase">
                                                     {w.difficulty || '—'}
                                                 </span>
+                                                <MemoryChip w={w} />
                                             </div>
                                             <span className="text-[10px] font-black px-3 py-1 rounded border bg-slate-800 text-slate-400 uppercase">
                                                 {w.family || '—'}
@@ -8994,7 +9075,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         <h3 className="text-green-300 font-black text-xs uppercase tracking-wider mb-1">✨ Uses Gemini</h3>
                                         <p className="text-slate-500 text-[11px] mb-3">falls back to Groq when the quota runs out</p>
                                         <ul className="text-slate-300 text-sm space-y-1.5">
-                                            {['Magic Fill', 'AI Improve', 'Writing feedback', 'Dictation feedback', 'Guesswork validation', 'Translation validation', 'Selection explanations'].map(f => (
+                                            {['Magic Fill', 'AI Improve', 'Writing feedback', 'Dictation feedback', 'Guesswork validation', 'Translation validation', 'Selection explanations', 'Talk to me: end-of-session summary'].map(f => (
                                                 <li key={f} className="flex gap-2"><span className="text-green-400">•</span>{f}</li>
                                             ))}
                                         </ul>
@@ -9004,13 +9085,16 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         <h3 className="text-orange-300 font-black text-xs uppercase tracking-wider mb-1">⚡ Always uses Groq</h3>
                                         <p className="text-slate-500 text-[11px] mb-3">never changes, whatever the badge says</p>
                                         <ul className="text-slate-300 text-sm space-y-1.5">
-                                            {['Talk to me', 'All audio / TTS', 'AI search', 'Spell check', 'Guesswork hints', 'Selection options', 'Frequency badge', 'Find & Merge'].map(f => (
+                                            {['Talk to me: Built-in voice', 'Talk to me: Writing chat (Gemini only if Groq fails)', 'Orpheus voices (TTS)', 'AI search', 'Spell check', 'Guesswork hints', 'Selection options', 'Frequency badge', 'Find & Merge'].map(f => (
                                                 <li key={f} className="flex gap-2"><span className="text-orange-400">•</span>{f}</li>
                                             ))}
                                         </ul>
                                     </div>
                                 </div>
 
+                                <div className="mt-4 bg-indigo-900/20 border border-indigo-500/30 rounded-2xl p-4 text-sm text-slate-300">
+                                    <b className="text-indigo-300">🎙️ Talk to me — Voice chat</b> always uses <b>Gemini Live</b>. It has its own allowance (per minute, not per day), so it does not spend the daily Gemini requests counted in the badge.
+                                </div>
                                 <p className="text-slate-500 text-xs mt-5 leading-relaxed">
                                     The right-hand list never switches provider — those features always run on Groq regardless of
                                     whether the badge shows Gemini or Groq.
@@ -9938,7 +10022,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         setOriginalEditData({...flashcardWords[flashcardIndex]});
                                         setShowAddModal(true);
                                     }}
-                                    onInfo={() => alert('🎴 FLASHCARDS EXERCISE\n✅ CLASSIFIES vocabulary (Active / Emerging / Passive)\n\n📊 HOW IT CLASSIFIES:\n🟢 Active: You know it well\n🟡 Emerging: Need more practice\n🔴 Passive: Difficult to remember\n\n🎯 HOW TO USE:\n• Click card to flip and see answer\n• Rate your knowledge (Active/Emerging/Passive)\n• 🧠 Memory mode: Shows hardest cards first\n• 🎲 Random mode: Shuffles all cards\n\n🔊 AUDIO:\n• Auto-plays context when card flips (if enabled)\n\n🎮 BUTTONS:\n• 🧠/🎲 = Toggle Memory/Random mode\n• 🔊/🔇 = Toggle audio on/off\n• 📖 = Open in dictionary\n• ℹ️ = Show this help\n• ✏️ = Edit current word\n• × = Close exercise\n• ← → = Navigate between cards\n• Active/Emerging/Passive = Rate difficulty')}
+                                    onInfo={() => alert('🎴 FLASHCARDS EXERCISE\n🧠 Adds RECOGNITION evidence to your memory\n(the level is calculated by the memory system — see ℹ️ How your learning works)\n\n📊 YOUR RATING:\n🟢 Active / 🟡 Emerging = you recognised it\n🔴 Passive = you did not\n\n🎯 HOW TO USE:\n• Click card to flip and see answer\n• Rate your knowledge (Active/Emerging/Passive)\n• 🧠 Memory mode: Shows hardest cards first\n• 🎲 Random mode: Shuffles all cards\n\n🔊 AUDIO:\n• Auto-plays context when card flips (if enabled)\n\n🎮 BUTTONS:\n• 🧠/🎲 = Toggle Memory/Random mode\n• 🔊/🔇 = Toggle audio on/off\n• 📖 = Open in dictionary\n• ℹ️ = Show this help\n• ✏️ = Edit current word\n• × = Close exercise\n• ← → = Navigate between cards\n• Active/Emerging/Passive = Rate difficulty')}
                                 />
 
                                 {/* 🆕 V11.2: Difficulty indicator */}
@@ -10515,7 +10599,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         setSelectedWordForDict(word);
                                         setShowDictionaryModal(true);
                                     }}
-                                    onInfo={() => alert('✓ SELECTION EXERCISE\n✅ CLASSIFIES vocabulary (Active / Emerging / Passive)\n\n📊 HOW IT CLASSIFIES:\n✅ First try correct = Active\n⚠️ Second try correct = Emerging\n❌ Third or more tries = Passive\n\n🎯 HOW TO PLAY:\n• Read the sentence with the blank\n• Choose the correct word from 6 options\n• You have unlimited attempts\n• Difficulty is based on number of tries\n\n🎮 BUTTONS:\n• 🧠/🎲 = Toggle Memory/Random mode\n• 📖 = Open in dictionary\n• ℹ️ = Show this help\n• ✏️ = Edit current word\n• × = Close exercise\n• Word options = Click to select answer\n• Edit Word = Modify current word\n• Next Word/Finish = Continue or complete')}
+                                    onInfo={() => alert('✓ SELECTION EXERCISE\n🧠 Adds RECOGNITION evidence to your memory\n(the level is calculated by the memory system — see ℹ️ How your learning works)\n\n📊 RESULT:\n✅ Correct in 1–2 tries = recognised\n❌ 3 or more tries = not recognised\n\n🎯 HOW TO PLAY:\n• Read the sentence with the blank\n• Choose the correct word from 6 options\n• You have unlimited attempts\n• Difficulty is based on number of tries\n\n🎮 BUTTONS:\n• 🧠/🎲 = Toggle Memory/Random mode\n• 📖 = Open in dictionary\n• ℹ️ = Show this help\n• ✏️ = Edit current word\n• × = Close exercise\n• Word options = Click to select answer\n• Edit Word = Modify current word\n• Next Word/Finish = Continue or complete')}
                                     onEdit={() => {
                                         setEditingWord(selectionWords[selectionIndex]);
                                         setOriginalEditData({...selectionWords[selectionIndex]});
@@ -10810,7 +10894,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         setOriginalEditData({...guessworkWords[guessworkIndex]});
                                         setShowAddModal(true);
                                     }}
-                                    onInfo={() => alert('🤔 GUESSWORK EXERCISE\n✅ CLASSIFIES vocabulary (Active / Emerging / Passive)\n\n📊 HOW IT CLASSIFIES:\n✅ Exact match = Active\n🤖 AI evaluates quality when not exact match:\n  • Active = Exact match or perfect synonym\n  • Emerging = Valid synonym with subtle difference\n  • Passive = Different meaning or doesn\'t fit context\n\n🎯 HOW TO PLAY:\n• Read the sentence with the blank\n• Write the correct word\n• Click 💡 Hint button (top-right of sentence) for help\n• Non-exact → AI evaluates and scores Active/Emerging/Passive\n\n🎮 BUTTONS:\n• 🧠/🎲 = Toggle Memory/Random mode\n• 💡 = Show hint (in sentence panel)\n• 📖 = Open in dictionary\n• ℹ️ = Show this help\n• ✏️ = Edit current word\n• × = Close exercise\n• Check Answer = Verify your answer (uses AI if not exact match)\n• Next Word/Finish = Continue or complete')}
+                                    onInfo={() => alert('🤔 GUESSWORK EXERCISE\n🧠 Adds RECALL evidence to your memory\n(the level is calculated by the memory system — see ℹ️ How your learning works)\n\n📊 RESULT:\n✅ Exact match or valid answer = recalled\n❌ Different meaning or doesn\'t fit = not recalled\n\n🎯 HOW TO PLAY:\n• Read the sentence with the blank\n• Write the correct word\n• Click 💡 Hint button (top-right of sentence) for help\n• Non-exact → AI evaluates and scores Active/Emerging/Passive\n\n🎮 BUTTONS:\n• 🧠/🎲 = Toggle Memory/Random mode\n• 💡 = Show hint (in sentence panel)\n• 📖 = Open in dictionary\n• ℹ️ = Show this help\n• ✏️ = Edit current word\n• × = Close exercise\n• Check Answer = Verify your answer (uses AI if not exact match)\n• Next Word/Finish = Continue or complete')}
                                 />
 
                                 {/* Context with blank - 🆕 V11.21: Hint button in top-right corner */}
@@ -11269,7 +11353,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         setOriginalEditData({...translationWords[translationIndex]});
                                         setShowAddModal(true);
                                     }}
-                                    onInfo={() => alert('🌐 TRANSLATION EXERCISE\n⛔ PRACTICE ONLY — does NOT classify vocabulary\n\n📊 CAMBRIDGE GRADING (V11.38):\n🟢 C1/C2: 0 errors - Perfect! 90-100%\n  • C2 = Very sophisticated grammar\n  • C1 = Advanced grammar\n🟡 B2: 1 error - Good, minor mistake, 70-85%\n🔴 B1: 2+ errors - Needs practice, 40-65%\n\n✅ Exact match = AI evaluates C1 or C2\n\n🎯 HOW TO PLAY:\n• Read Spanish translation\n• Translate to English\n• Type OR use 🎤 voice\n• Press ENTER to check\n• Get Cambridge evaluation\n• Detailed feedback on ENGLISH errors only\n\n🎤 VOICE TO TEXT:\n• Click microphone 🎤\n• Speak English translation\n• Text appears automatically\n• 📱 Mobile: Enable mic in browser settings\n\n🎮 BUTTONS:\n• 🧠/🎲 = Memory/Random\n• 🎤 = Voice input\n• 📖 = Dictionary\n• ✏️ = Edit word\n• × = Close\n• Check Translation = Evaluate\n• Next/Finish = Continue')}
+                                    onInfo={() => alert('🌐 TRANSLATION EXERCISE\n🧠 C1/C2 adds PRODUCTION evidence; B1 counts as a failed attempt; B2 is neutral\n\n📊 CAMBRIDGE GRADING (V11.38):\n🟢 C1/C2: 0 errors - Perfect! 90-100%\n  • C2 = Very sophisticated grammar\n  • C1 = Advanced grammar\n🟡 B2: 1 error - Good, minor mistake, 70-85%\n🔴 B1: 2+ errors - Needs practice, 40-65%\n\n✅ Exact match = AI evaluates C1 or C2\n\n🎯 HOW TO PLAY:\n• Read Spanish translation\n• Translate to English\n• Type OR use 🎤 voice\n• Press ENTER to check\n• Get Cambridge evaluation\n• Detailed feedback on ENGLISH errors only\n\n🎤 VOICE TO TEXT:\n• Click microphone 🎤\n• Speak English translation\n• Text appears automatically\n• 📱 Mobile: Enable mic in browser settings\n\n🎮 BUTTONS:\n• 🧠/🎲 = Memory/Random\n• 🎤 = Voice input\n• 📖 = Dictionary\n• ✏️ = Edit word\n• × = Close\n• Check Translation = Evaluate\n• Next/Finish = Continue')}
                                 />
 
                                 {/* Spanish translation panel */}
@@ -11973,7 +12057,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         {/* Difficulty Distribution — coloured cards, no big emoji circles */}
                                         <div className="glass-card rounded-xl px-3 sm:px-5 py-3">
                                             <div className="flex items-center justify-between mb-2">
-                                                <span className="text-[9px] sm:text-xs font-black uppercase text-slate-400 tracking-widest">Difficulty Distribution</span>
+                                                <span className="text-[9px] sm:text-xs font-black uppercase text-slate-400 tracking-widest">Difficulty Distribution{statsData.memory && statsData.memory.inMemory > 0 && <span className="normal-case font-bold text-teal-300 tracking-normal"> · 🧠 {statsData.memory.inMemory} in memory · 🎯 {statsData.memory.dueNow} due · {statsData.memory.dueWeek} next 7 days · 🏆 {statsData.memory.automatic}</span>}</span>
                                                 <button onClick={resetDifficulty} className="text-[8px] sm:text-[9px] font-black uppercase bg-yellow-600/20 hover:bg-yellow-600/30 border border-yellow-500/30 text-yellow-300 px-2 sm:px-3 py-1 rounded-full transition-colors">🟡 Reset Difficulty</button>
                                             </div>
                                             <div className="grid grid-cols-4 gap-2">
@@ -12012,7 +12096,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     <div className="flex flex-wrap justify-between items-center gap-1">
                                                         <div className="flex items-center gap-1.5">
                                                             <span className="text-white font-bold text-sm">🃏 Flashcards</span>
-                                                            <span className="text-[8px] font-black uppercase bg-green-900/40 text-green-400 border border-green-500/40 px-1.5 py-0.5 rounded-full">Classifies</span>
+                                                            <span className="text-[8px] font-black uppercase bg-sky-900/40 text-sky-300 border border-sky-500/40 px-1.5 py-0.5 rounded-full">Recognition</span>
                                                         </div>
                                                         <div className="flex items-center gap-2 sm:gap-4 text-xs sm:text-sm">
                                                             <span className="text-green-400 font-bold">🟢 {statsData.exercises.flashcard.active}</span>
@@ -12043,7 +12127,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     <div className="flex flex-wrap justify-between items-center gap-1">
                                                         <div className="flex items-center gap-1.5">
                                                             <span className="text-white font-bold text-sm">✔ Selection</span>
-                                                            <span className="text-[8px] font-black uppercase bg-green-900/40 text-green-400 border border-green-500/40 px-1.5 py-0.5 rounded-full">Classifies</span>
+                                                            <span className="text-[8px] font-black uppercase bg-sky-900/40 text-sky-300 border border-sky-500/40 px-1.5 py-0.5 rounded-full">Recognition</span>
                                                         </div>
                                                         <div className="flex items-center gap-2 sm:gap-4 text-xs sm:text-sm">
                                                             <span className="text-green-400 font-bold">🟢 {statsData.exercises.selection.active}</span>
@@ -12059,7 +12143,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     <div className="flex flex-wrap justify-between items-center gap-1">
                                                         <div className="flex items-center gap-1.5">
                                                             <span className="text-white font-bold text-sm">✏️ Guesswork</span>
-                                                            <span className="text-[8px] font-black uppercase bg-green-900/40 text-green-400 border border-green-500/40 px-1.5 py-0.5 rounded-full">Classifies</span>
+                                                            <span className="text-[8px] font-black uppercase bg-yellow-900/40 text-yellow-300 border border-yellow-500/40 px-1.5 py-0.5 rounded-full">Recall</span>
                                                         </div>
                                                         <div className="flex items-center gap-2 sm:gap-4 text-xs sm:text-sm">
                                                             <span className="text-green-400 font-bold">🟢 {statsData.exercises.guesswork.active}</span>
@@ -12075,7 +12159,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     <div className="flex flex-wrap justify-between items-center gap-1">
                                                         <div className="flex items-center gap-1.5">
                                                             <span className="text-white font-bold text-sm">🌐 Translation</span>
-                                                            <span className="text-[8px] font-black uppercase bg-slate-800 text-slate-500 border border-slate-600 px-1.5 py-0.5 rounded-full">Practice only</span>
+                                                            <span className="text-[8px] font-black uppercase bg-green-900/40 text-green-300 border border-green-500/40 px-1.5 py-0.5 rounded-full">Production</span>
                                                         </div>
                                                         <div className="flex items-center gap-2 sm:gap-4 text-xs sm:text-sm">
                                                             <span className="text-green-300 font-semibold">C2: <span className="font-black text-white">{statsData.exercises.translation.gradeC2}</span></span>
@@ -12086,6 +12170,25 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         </div>
                                                     </div>
                                                 </button>
+
+                                                {/* 🆕 V16.2: Talk to me */}
+                                                {statsData.exercises.talk && (
+                                                <div className="w-full bg-indigo-900/20 px-3 sm:px-4 py-2.5 rounded-xl border border-indigo-500/20">
+                                                    <div className="flex flex-wrap justify-between items-center gap-1">
+                                                        <div className="flex items-center gap-1.5">
+                                                            <span className="text-white font-bold text-sm">🎙️ Talk to me</span>
+                                                            <span className="text-[8px] font-black uppercase bg-green-900/40 text-green-300 border border-green-500/40 px-1.5 py-0.5 rounded-full">Production</span>
+                                                        </div>
+                                                        <div className="flex items-center gap-2 sm:gap-4 text-xs sm:text-sm">
+                                                            <span className="text-green-400 font-bold">🟢 {statsData.exercises.talk.active}</span>
+                                                            <span className="text-yellow-400 font-bold">🟡 {statsData.exercises.talk.emerging}</span>
+                                                            <span className="text-red-400 font-bold">🔴 {statsData.exercises.talk.passive}</span>
+                                                            <span className="text-indigo-300 font-black">{statsData.exercises.talk.count} practiced</span>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                                )}
+                                                <p className="text-[10px] text-slate-500 px-1">The badge shows what each exercise proves to your memory. Colours are the words' current level, shared by all exercises. Writing adds production evidence too but has no counter.</p>
 
                                             </div>
                                         </div>
@@ -12757,6 +12860,72 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             </div>
                         </div>
                     )}
+                    {/* 🆕 V16.2: Today */}
+                    {showToday && (
+                        <div className="fixed inset-0 bg-black/90 z-[110] flex items-center justify-center p-2 sm:p-4" onClick={() => setShowToday(false)}>
+                            <div className="glass-card p-4 sm:p-8 rounded-3xl w-full max-w-2xl overflow-y-auto custom-scroll space-y-4" style={{maxHeight: '96dvh'}} onClick={e => e.stopPropagation()}>
+                                <div className="flex justify-between items-center">
+                                    <h2 className="text-xl sm:text-2xl font-black main-gradient uppercase italic">📅 Today</h2>
+                                    <div className="flex items-center gap-3">
+                                        <button type="button" onClick={() => setShowLearningInfo(true)} className="text-xs font-bold text-teal-300 hover:text-white">ℹ️ How it works</button>
+                                        <button onClick={() => setShowToday(false)} className="text-slate-400 hover:text-white text-3xl">&times;</button>
+                                    </div>
+                                </div>
+                                {!today ? <div className="text-center py-8 text-slate-400 animate-pulse">Loading…</div> : (
+                                    <>
+                                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                                            {[
+                                                ['🎯', today.due.length, 'due now', 'text-orange-300'],
+                                                ['🔥', today.streak, today.streak === 1 ? 'day streak' : 'days streak', 'text-yellow-300'],
+                                                ['📈', today.week, 'practised this week', 'text-teal-300'],
+                                                ['🏆', today.automatic, 'automatic', 'text-green-300']
+                                            ].map(([icon, n, label, color]) => (
+                                                <div key={label} className="text-center bg-slate-800/60 border border-white/5 rounded-xl py-3">
+                                                    <div className={`text-2xl font-black ${color}`}>{icon} {n}</div>
+                                                    <div className="text-[10px] uppercase font-black text-slate-500 tracking-wider">{label}</div>
+                                                </div>
+                                            ))}
+                                        </div>
+                                        <div className="text-xs text-slate-400">
+                                            {today.dueProd} to <b className="text-white">produce</b> · {today.dueRec} to <b className="text-white">recognise</b> · {today.total} words in your memory ({today.levels.Active} Active · {today.levels.Emerging} Emerging · {today.levels.Passive} Passive)
+                                        </div>
+                                        {today.due.length > 0 ? (
+                                            <div className="flex flex-wrap gap-1.5">
+                                                {today.due.slice(0, 24).map(w => (
+                                                    <span key={w.id} className="text-[11px] px-2 py-1 rounded-full bg-orange-900/20 border border-orange-500/30 text-orange-200">{w.vocabulary}</span>
+                                                ))}
+                                                {today.due.length > 24 && <span className="text-[11px] px-2 py-1 text-slate-500">+{today.due.length - 24} more</span>}
+                                            </div>
+                                        ) : (
+                                            <div className="p-4 rounded-xl bg-green-900/20 border border-green-500/30 text-green-200 text-sm text-center">✅ Nothing due right now. A short session with new words will still help.</div>
+                                        )}
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                            <button onClick={() => openTalkWith('text')} className="py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-sm">✍️ Writing practice</button>
+                                            <button onClick={() => openTalkWith('voice')} className="py-4 rounded-2xl bg-indigo-600 hover:bg-indigo-500 text-white font-black uppercase text-sm">🎙️ Conversation</button>
+                                        </div>
+                                        <p className="text-[11px] text-slate-500 text-center">Both use 🧠 Smart selection: the words due now come first. Suggested routine: writing practice first, then a short conversation.</p>
+                                        <div>
+                                            <div className="text-[10px] uppercase font-black text-slate-500 tracking-widest mb-2">Next 7 days</div>
+                                            <div className="flex items-end gap-1.5 h-20">
+                                                {today.forecast.map((n, i) => {
+                                                    const max = Math.max(1, ...today.forecast);
+                                                    const day = new Date(Date.now() + i * 86400000).toLocaleDateString('en-GB', { weekday: 'short' });
+                                                    return (
+                                                        <div key={i} className="flex-1 flex flex-col items-center justify-end gap-1 h-full">
+                                                            <span className="text-[10px] text-slate-400">{n}</span>
+                                                            <div className="w-full rounded-t bg-teal-500/60" style={{ height: `${Math.max(4, (n / max) * 100)}%` }} />
+                                                            <span className="text-[10px] text-slate-500">{i === 0 ? 'Today' : day}</span>
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
+                                    </>
+                                )}
+                            </div>
+                        </div>
+                    )}
+
                     {/* 🆕 V16.0: how the learning system works */}
                     {showLearningInfo && (
                         <div className="fixed inset-0 bg-black/90 z-[120] flex items-center justify-center p-2 sm:p-4" onClick={() => setShowLearningInfo(false)}>
