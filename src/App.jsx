@@ -3,7 +3,7 @@ import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V
 import { lookupMeanings, enrichWord, pickSensePrompt, verifyStoredWord, measuredFrequency, FAMILIES as WORD_FAMILIES } from './wordData.js' // 🆕 V16.7
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
 import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE, buildDailyPlan, dueForecast, localDay } from './memory.js' // 🆕 V16.0
-import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty, findUnderstandingPairs, buildUnderstoodPrompt, verifyUnderstood, highlightSegments } from './vocabEvaluation.js' // 🆕 V15.05
+import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty, findUnderstandingPairs, buildUnderstoodPrompt, verifyUnderstood, highlightSegments, genuineUsages, attachContext, isAskingAbout } from './vocabEvaluation.js' // 🆕 V15.05
 
         const FAMILIES = ["Noun", "Adjective", "Adverb", "Verb", "Phrasal Verb", "Preposition", "Idiom", "Chunk"];
         const DIFFICULTIES = ["Passive", "Emerging", "Active"];
@@ -566,7 +566,22 @@ ALTER TABLE vocabulary_v4
                 return t.plan.steps.findIndex((st, i) => i > fromIdx && !t.status[i].done && !skipped.includes(st.key))
                     ?? -1;
             }
+            function stopAllAudio() {
+                speakTokenRef.current++;
+                if (groqAudioRef.current) { try { groqAudioRef.current.pause(); } catch (e) {} groqAudioRef.current = null; }
+                stopLiveSpeech();
+            }
+            async function undoSessionResult(id) {
+                const u = sessionUndoRef.current || (sessionView && sessionView.undo);
+                const row = u && u.snap[id];
+                if (!row) return;
+                const { id: _, ...cols } = row;
+                await supabase.from('vocabulary_v4').update(cols).eq('id', id);
+                setSessionView(v => v && v.undo ? { ...v, undo: { ...v.undo, undone: [...(v.undo.undone || []), id] } } : v);
+                playTone('tap');
+            }
             async function sessionStepEnded() {
+                stopAllAudio();
                 const ran = todayStepRef.current;
                 const ms = closeSessionStepClock();
                 setSessionView({ type: 'loading', title: 'Saving…', icon: '⏳' });
@@ -574,28 +589,34 @@ ALTER TABLE vocabulary_v4
                 if (!t || !ran) { setSessionView(null); setSessionOn(false); return; }
                 const idx = t.plan.steps.findIndex(st => st.key === ran.key);
                 const finished = idx >= 0 && t.status[idx].done;
-                // level changes in this step
-                let ups = 0;
+                // level changes in this step — new words "start", they don't "level up"
+                let ups = 0, started = 0, weak = 0;
                 const ids = Object.keys(sessionBeforeRef.current);
                 if (ids.length) {
                     const { data: after } = await supabase.from('vocabulary_v4').select('id, difficulty').in('id', ids);
-                    for (const w of after || []) if ((LEVEL_RANK[w.difficulty] || 0) > (LEVEL_RANK[sessionBeforeRef.current[w.id]] || 0)) ups++;
+                    for (const w of after || []) {
+                        const before = sessionBeforeRef.current[w.id];
+                        if (!LEVEL_RANK[before]) { if (w.difficulty) started++; }
+                        else if ((LEVEL_RANK[w.difficulty] || 0) > LEVEL_RANK[before]) ups++;
+                        if (w.difficulty === 'Passive') weak++;
+                    }
                 }
+                const undo = sessionUndoRef.current; sessionUndoRef.current = null;
                 const tot = readSessionStore('session_totals', { ups: 0, words: 0 });
                 if (finished) localStorage.setItem('session_totals', JSON.stringify({ ...tot, ups: tot.ups + ups, words: tot.words + ran.ids.length }));
                 const nextIdx = nextSessionStep(t);
-                const stats = { words: ran.ids.length, practised: idx >= 0 ? t.status[idx].practised : 0, minutes: Math.max(1, Math.round(ms / 60000)), ups };
+                const stats = { words: ran.ids.length, practised: idx >= 0 ? t.status[idx].practised : 0, minutes: Math.max(1, Math.round(ms / 60000)), ups, started, weak };
                 if (!finished) { setSessionView({ type: 'incomplete', ran, stats, t, nextIdx }); return; }
-                if (nextIdx === -1) { endSession(t); return; }
+                if (nextIdx === -1) { endSession(t, undo); return; }
                 playTone('step'); celebrate('small');
                 const timeUp = sessionElapsedMs() >= t.plan.minutes * 60000;
-                setSessionView({ type: 'complete', ran, stats, t, next: t.plan.steps[nextIdx], nextIdx, timeUp });
+                setSessionView({ type: 'complete', ran, stats, t, next: t.plan.steps[nextIdx], nextIdx, timeUp, undo });
             }
-            function endSession(t) {
+            function endSession(t, undo = null) {
                 playTone('done'); celebrate('big');
                 const tot = readSessionStore('session_totals', { ups: 0, words: 0 });
                 todayRunRef.current = false;
-                setSessionView({ type: 'end', t, minutes: Math.max(1, Math.round(sessionElapsedMs() / 60000)), ups: tot.ups, words: tot.words });
+                setSessionView({ type: 'end', t, minutes: Math.max(1, Math.round(sessionElapsedMs() / 60000)), ups: tot.ups, words: tot.words, undo });
             }
             function sessionContinue(step, { write = false } = {}) {
                 playTone('tap');
@@ -983,6 +1004,7 @@ ALTER TABLE vocabulary_v4
                 setLiveEval(null);
                 setLivePaused(false);
                 liveSeenRef.current = new Set();
+                coachRef.current = { wrap: false, done: false };
                 setLiveStatus('loading');
 
                 const words = await loadPracticeWords(filter);
@@ -1031,10 +1053,11 @@ WRITTEN CHAT RULES:
                     systemPrompt,
                     voiceName: geminiLiveVoice,
                     onStatus: st => setLiveStatus(st),
+                    onTurnComplete: left => coachTutor(session, left), // 🆕 V17.01: Today mode only
                     onTranscript: t => {
                         setLiveTranscript(t);
                         // 🆕 V15.18: instant celebration the first time the learner says a target word
-                        const usages = findUsages(t, liveWordsRef.current);
+                        const usages = genuineUsages(t, liveWordsRef.current);
                         for (const [vocab, hits] of usages) {
                             if (hits.length && !liveSeenRef.current.has(vocab)) {
                                 liveSeenRef.current.add(vocab);
@@ -1324,6 +1347,27 @@ WRITTEN CHAT RULES:
                 if (myToken === liveTextTokenRef.current) setLiveStatus('text');
             }
 
+            // 🆕 V17.01: in Today's session the app keeps the tutor on track until every word is used
+            const coachRef = useRef({ wrap: false, done: false });
+            function coachTutor(session, left) {
+                if (!todayRunRef.current || liveSessionRef.current !== session) return;
+                const words = liveWordsRef.current || [];
+                const usages = genuineUsages(session.getTranscript(), words);
+                const remaining = words.filter(w => !(usages.get(w.vocabulary) || []).length).map(w => w.vocabulary);
+                if (coachRef.current.wrap) {
+                    // that was the goodbye: finish, save and move on
+                    if (coachRef.current.done) return;
+                    coachRef.current.done = true;
+                    setTimeout(() => { if (liveSessionRef.current === session) stopLiveSession(); }, (left || 0) + 900);
+                    return;
+                }
+                if (remaining.length === 0) {
+                    coachRef.current.wrap = true;
+                    session.sendNote('[Message from the app, not from the learner. Never mention or read it out.] The learner has now used every target expression. Close the conversation warmly in one or two short sentences and say goodbye. Do not ask any more questions.', true);
+                } else {
+                    session.sendNote(`[Message from the app, not from the learner. Never mention or read it out.] Expressions the learner has NOT used yet (they must say them themselves): ${remaining.join(', ')}. Keep the conversation going and, with your next questions, steer it so they need these expressions. If they say they don't understand one, explain it simply and ask them to use it in a sentence of their own. Do NOT wrap up or say goodbye yet. If the learner asks which target words you used, answer truthfully.`, false);
+                }
+            }
             function stopLiveSession({ evaluate = true } = {}) {
                 stopLiveSpeech();
                 liveTextTokenRef.current++;
@@ -1407,7 +1451,7 @@ WRITTEN CHAT RULES:
                 let judged = [];
                 let judgeError = '';
                 if (found.length > 0) {
-                    const prompt = buildJudgePrompt(found);
+                    const prompt = buildJudgePrompt(attachContext(found, transcript)); // 🆕 V17.01: with the conversation around it
                     let parsed = null;
                     try {
                         if (geminiApiKey.trim()) {
@@ -1487,6 +1531,14 @@ WRITTEN CHAT RULES:
                 if (memoryState === 'ready') {
                     const items = liveEval.rows.filter(r => r.apply && r.evidence);
                     setLiveEval(prev => ({ ...prev, saving: true }));
+                    // 🆕 V17.01: in Today's session results are saved straight away; keep a copy so each one can be undone
+                    if (todayRunRef.current && items.length) {
+                        const { data: snap } = await supabase.from('vocabulary_v4').select(`id, difficulty, talk_count, ${MEMORY_COLUMNS}`).in('id', items.map(r => r.id || (r.word && r.word.id)));
+                        sessionUndoRef.current = {
+                            snap: Object.fromEntries((snap || []).map(r => [r.id, r])),
+                            results: items.map(r => ({ id: r.id || (r.word && r.word.id), vocabulary: r.vocabulary, verdict: r.verdict, good: !!r.evidence.success, note: r.note || '' }))
+                        };
+                    }
                     let ok = 0;
                     for (const r of items) {
                         const res = await recordEvidence(r.word || { id: r.id }, r.evidence.kind, r.evidence.success, cur => ({ talk_count: (Number(cur.talk_count) || 0) + 1 }));
@@ -2201,7 +2253,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const livePracticed = useMemo(() => {
                 const words = liveWordsRef.current || [];
                 if (!words.length || !liveTranscript.length) return 0;
-                const usages = findUsages(liveTranscript, words);
+                const usages = genuineUsages(liveTranscript, words); // 🆕 V17.01: asking about a word is not using it
                 return words.filter(w => (usages.get(w.vocabulary) || []).length > 0).length;
             }, [liveTranscript]);
             // 🆕 V15.05: keep the live transcript scrolled to the latest turn
@@ -2381,6 +2433,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const voiceSwapRef = useRef(false);
             const autoStartLiveRef = useRef(false);
             const reviewQueueRef = useRef([]);
+            const sessionUndoRef = useRef(null);
             const [showDataMenu, setShowDataMenu] = useState(false);
             const exerciseOpen = showFlashcards || showTranslation || showLiveModal || showSelection || showGuesswork || showDictation || showWriting;
             const exerciseWasOpenRef = useRef(false);
@@ -2403,6 +2456,12 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                 const t = setInterval(() => setSessionTick(x => x + 1), 15000);
                 return () => clearInterval(t);
             }, [sessionOn]);
+            useEffect(() => {
+                if (todayRunRef.current && liveStatus === 'text_done') { const t = setTimeout(() => stopLiveSession(), 1200); return () => clearTimeout(t); }
+            }, [liveStatus]);
+            useEffect(() => {
+                if (todayRunRef.current && showLiveModal && liveEval && !liveEval.loading && !liveEval.saving && liveEval.saved === undefined && Array.isArray(liveEval.rows)) applyLiveEvaluation();
+            }, [liveEval]);
             useEffect(() => {
                 // Today's Talk steps start straight away, no set-up screen
                 if (autoStartLiveRef.current && showLiveModal && liveFilter === 'preset') {
@@ -3355,6 +3414,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
 
             // 🆕 V13.5: Groq TTS audio ref
             const groqAudioRef = React.useRef(null);
+            const speakTokenRef = React.useRef(0);
             
             // 🆕 V13.5: Helper — select best British browser voice (Auto logic)
             function getBestBrowserVoice(voices) {
@@ -3390,6 +3450,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             
             // 🆕 V13.5: speakText — Groq HD at normal speed, best browser voice at slow speed
             function speakText(text, speed = 1.0, useDelay = true) {
+                const myToken = ++speakTokenRef.current; // 🆕 V17.01
                 if (groqAudioRef.current) { groqAudioRef.current.pause(); groqAudioRef.current = null; }
                 if ('speechSynthesis' in window) window.speechSynthesis.cancel();
                 
@@ -3424,6 +3485,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                             groqAudioRef.current = audio;
                             audio.onended = () => URL.revokeObjectURL(url);
                             audio.onerror = () => { URL.revokeObjectURL(url); speakBrowserTTS(text, speed, false); };
+                            if (myToken !== speakTokenRef.current) { URL.revokeObjectURL(url); return; }
                             await audio.play();
                         } catch(e) {
                             console.error('Groq TTS error:', e);
@@ -4465,6 +4527,7 @@ Return ONLY valid JSON, no explanation.` }],
                         setFlashcardIndex(flashcardIndex + 1);
                         setIsFlipped(false);
                     } else if (todayRunRef.current) {
+                        stopAllAudio();
                         setTimeout(() => setShowFlashcards(false), 500); // 🆕 V16.10: last card → back to Today, next step
                     }
                 } catch (error) {
@@ -7734,7 +7797,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.0</span>
+                                        English Booster <span className="version-text">v17.01</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -13203,7 +13266,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     className={`p-3 rounded-xl text-sm ${msg.role === 'assistant' ? 'bg-teal-900/30 border border-teal-700/30 text-teal-200' : 'bg-slate-800 border border-slate-700 text-slate-200 ml-6'} ${msg.role === 'assistant' && msg.hasAudio ? 'cursor-pointer hover:brightness-125' : ''}`}>
                                                     <span className="text-xs font-black uppercase text-slate-500 block mb-1">{msg.role === 'assistant' ? <>🤖 Tutor{msg.hasAudio ? ' · 🔁' : ''}</> : '🎤 You'}</span>
                                                     {highlightSegments(msg.text, liveWordsRef.current).map((seg, k) => seg.hit
-                                                        ? <mark key={k} className={`rounded px-1 font-black ${msg.role === 'assistant' ? 'bg-yellow-400/25 text-yellow-200' : 'bg-green-400/30 text-green-200'}`}>{seg.text}</mark>
+                                                        ? <mark key={k} title={msg.role === 'assistant' ? 'Target expression used by the tutor' : (isAskingAbout(msg.text) ? 'You asked about it — not counted as used' : 'Detected — the final summary judges whether it was used correctly')} className={`rounded px-1 font-black ${msg.role === 'assistant' ? 'bg-yellow-400/25 text-yellow-200' : isAskingAbout(msg.text) ? 'bg-slate-500/30 text-slate-200 line-through decoration-slate-400/60' : 'bg-sky-400/25 text-sky-100'}`}>{seg.text}</mark>
                                                         : <span key={k}>{seg.text}</span>)}
                                                 </div>
                                             ))}
@@ -13408,10 +13471,28 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         <div className="eb-anim" style={{ animation: 'ebPop .4s .15s ease-out both' }}>
                                             <div className="text-2xl font-black text-white">{ok ? `${v.ran.title} done` : `${v.ran.title} not finished`}</div>
                                             <div className="text-sm text-slate-300 mt-1">
-                                                {ok ? <>{v.stats.words} word{v.stats.words > 1 ? 's' : ''} · {v.stats.minutes} min{v.stats.ups > 0 && <> · <span className="text-green-300 font-bold">⬆ {v.stats.ups} levelled up</span></>}</>
+                                                {ok ? <>{v.stats.words} word{v.stats.words > 1 ? 's' : ''} · {v.stats.minutes} min
+                                                    {v.stats.started > 0 && <> · <span className="text-sky-300 font-bold">🌱 {v.stats.started} started</span></>}
+                                                    {v.stats.ups > 0 && <> · <span className="text-green-300 font-bold">⬆ {v.stats.ups} levelled up</span></>}
+                                                    {v.stats.weak > 0 && <> · <span className="text-orange-300 font-bold">🔁 {v.stats.weak} need more practice</span></>}</>
                                                     : <>{v.stats.practised}/{v.ran.ids.length} words practised. You can go back to it or skip it for today.</>}
                                             </div>
                                         </div>
+                                        {v.undo && v.undo.results.length > 0 && (
+                                            <div className="eb-anim text-left rounded-2xl bg-slate-800/60 border border-white/10 divide-y divide-white/5" style={{ animation: 'ebPop .4s .25s ease-out both' }}>
+                                                {v.undo.results.map(r => {
+                                                    const undone = (v.undo.undone || []).includes(r.id);
+                                                    return (
+                                                        <div key={r.id} className={`flex items-center gap-2 px-3 py-2 text-sm ${undone ? 'opacity-40 line-through' : ''}`}>
+                                                            <span>{r.good ? '✅' : r.verdict === 'unknown' ? '❓' : '❌'}</span>
+                                                            <span className="font-bold text-white">{r.vocabulary}</span>
+                                                            <span className="text-xs text-slate-300 flex-1 truncate" title={r.note}>{r.note}</span>
+                                                            {!undone && <button onClick={() => undoSessionResult(r.id)} title="Undo this result: the word goes back to how it was before this step" className="text-xs font-bold text-slate-300 hover:text-white whitespace-nowrap">↩ Undo</button>}
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        )}
                                         {ok && v.timeUp && (
                                             <div className="eb-anim p-4 rounded-2xl bg-orange-900/30 border border-orange-500/40 text-orange-100" style={{ animation: 'ebPop .4s .3s ease-out both' }}>
                                                 <div className="font-black">⏱ {v.t.plan.minutes} min reached</div>

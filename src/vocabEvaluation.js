@@ -204,7 +204,12 @@ export function buildJudgePrompt(foundWords) {
     const items = foundWords.map((w, i) => {
         const meaning = [w.family && `(${w.family})`, w.synonyms && `synonyms: ${w.synonyms}`, w.context && `example: "${w.context}"`]
             .filter(Boolean).join(' | ');
-        const sentences = w.sentences.map(s => `    - "${s}"`).join('\n');
+        const sentences = w.sentences.map((s, k) => {
+            const c = w.contexts && w.contexts[k];
+            const ctx = c ? `\n        [tutor just before: "${String(c.before).slice(0, 300)}"]${c.after ? `\n        [tutor right after: "${String(c.after).slice(0, 300)}"]` : ''}${c.next ? `\n        [learner's next turn: "${String(c.next).slice(0, 200)}"]` : ''}` : '';
+            const hint = isAskingAbout(s) ? '\n        (app note: this sentence MAY be the learner asking about the word — decide from the context)' : '';
+            return `    - "${s}"${ctx}${hint}`;
+        }).join('\n');
         return `${i + 1}. "${w.vocabulary}" ${meaning}\n  The learner said:\n${sentences}`;
     }).join('\n\n');
 
@@ -214,11 +219,12 @@ For EACH item decide:
 - "correct": the learner used it themselves in their own sentence, with the right meaning and acceptable grammar.
 - "guessed": the learner only said the word or expression as an answer (e.g. naming it after the tutor defined it), without using it in a sentence of their own.
 - "incorrect": wrong meaning, wrong form, or clearly wrong grammar around the item.
-- "unknown": the learner says they don't know the item, or asks what it means / asks you to explain it (e.g. "What does X mean?", "Can you describe X for me?", "I don't know X"). Saying the word to ask about it is NOT using it.
+- "unknown": the learner shows they don't know or don't understand the item — in ANY wording: asking what it means, saying they don't understand or don't get it, asking the tutor to explain, or the tutor then having to explain it because they didn't follow. Saying the word to ask about it is NOT using it, even if the sentence contains it perfectly.
 - "not_used": the words appear only by coincidence and the learner was not actually using this item (e.g. "put the phone down off the table" is not "put off").
 
 Rules:
-- Judge ONLY the sentences given. Never assume anything the learner did not say.
+- Judge ONLY the sentences given, but READ THE CONTEXT around them (the tutor's lines before and after, the learner's next turn): it tells you whether the learner was really using the item, only repeating it, or asking about it.
+- Think like a human examiner listening to the whole exchange, not like a keyword matcher. A sentence can contain the item and still be a question about it, or use it with the wrong meaning for the situation being discussed.
 - "quote" MUST be copied word for word from one of that item's sentences.
 - Be strict: if the meaning is wrong, it is "incorrect" even if the grammar is fine.
 - Ignore obvious speech-recognition slips that are not about the item.
@@ -232,9 +238,37 @@ Return ONLY a JSON array, one object per item, in the same order:
 }
 
 const ASKING_RE = /\b(what does|what do|what is|what's|what are|meaning|mean\?|means\?|don'?t know|do not know|never heard|no idea|define|definition)\b|\b(describe|explain)\b[^.?!]{0,40}\b(for me|meaning|word|mean)\b/i;
-/** True when the sentence asks about a word instead of using it. */
+// V17.01: statements that show the learner doesn't understand, with or without a question mark
+const NOT_UNDERSTOOD_RE = /\b(don'?t|do not|didn'?t|did not|can'?t|cannot) (understand|get|know|follow)\b|\bnot sure (what|about)\b|\bmeaning of\b|\bnever heard\b|\bno idea\b|\bwhat do you mean\b|\bwhat does\b[^.?!]{0,40}\bmean\b|\b(can|could) you (explain|describe|define|tell me)\b[^.?!]{0,30}\b(what|meaning|means?|for me|word)\b|\bwhat('s| is) (that|this)\b/i;
+/** A hint (not a verdict): the sentence looks like asking about a word instead of using it. */
 export function isAskingAbout(sentence) {
-    return ASKING_RE.test(sentence || '') && (/\?/.test(sentence) || /don'?t know|do not know|never heard|no idea/i.test(sentence));
+    const t = sentence || '';
+    return NOT_UNDERSTOOD_RE.test(t) || (ASKING_RE.test(t) && /\?/.test(t));
+}
+
+/** Code-detected usages, without the sentences that only ask about the word. */
+export function genuineUsages(transcript, words) {
+    const usages = findUsages(transcript, words);
+    const out = new Map();
+    for (const [k, list] of usages) out.set(k, (list || []).filter(x => !isAskingAbout(x)));
+    return out;
+}
+
+/** V17.01: give the judge the surrounding conversation for each sentence (what the tutor said before and after). */
+export function attachContext(found, transcript) {
+    const turns = (transcript || []).filter(t => t && t.text);
+    const norm = x => normaliseText(x);
+    return found.map(w => ({
+        ...w,
+        contexts: w.sentences.map(sen => {
+            const i = turns.findIndex(t => t.role === 'user' && norm(t.text).includes(norm(sen)));
+            if (i === -1) return null;
+            const before = [...turns.slice(0, i)].reverse().find(t => t.role !== 'user');
+            const after = turns.slice(i + 1).find(t => t.role !== 'user');
+            const next = turns.slice(i + 1).find(t => t.role === 'user');
+            return { before: before ? before.text : '', after: after ? after.text : '', next: next ? next.text : '' };
+        })
+    }));
 }
 
 /**
@@ -248,8 +282,8 @@ export function verifyJudgements(foundWords, judgements) {
         const verdict = j && ['correct', 'guessed', 'incorrect', 'unknown', 'not_used'].includes(j.verdict) ? j.verdict : null;
         const quote = normaliseText(j?.quote);
         const quoteIsReal = !!quote && w.sentences.some(s => normaliseText(s).includes(quote) || quote.includes(normaliseText(s)));
-        // V16.1: asking what a word means is not using it, whatever the AI said
-        if (w.sentences.every(isAskingAbout)) {
+        // V17.01: the AI decides from the context; the phrase check is only the fallback when the AI can't be checked
+        if ((!verdict || !quoteIsReal) && w.sentences.every(isAskingAbout)) {
             return { ...w, verdict: 'unknown', quote: w.sentences[0], note: 'You asked about this word, so it counts as not known yet.' };
         }
         if (!verdict || !quoteIsReal) {

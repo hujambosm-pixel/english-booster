@@ -175,6 +175,14 @@ export class GeminiLiveSession {
         return true;
     }
 
+    // V17.01: a note from the app to the tutor — not shown, not part of the transcript.
+    // respond=false only adds it to the context; respond=true makes the tutor answer now.
+    sendNote(text, respond = false) {
+        if (!this.ready || !text) return false;
+        this._send({ clientContent: { turns: [{ role: 'user', parts: [{ text }] }], turnComplete: !!respond } });
+        return true;
+    }
+
     // V15.16: play a tutor turn again with the same voice
     replay(id) {
         const turn = this.transcript.find(t => t.id === id);
