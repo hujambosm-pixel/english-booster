@@ -60,6 +60,29 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
         const DEFAULT_MAGIC_FILL_PROMPT = 'For the English word/expression "{word}", provide:\n\n1. SYNONYMS: ONLY a comma-separated list of 2-4 British English synonyms — terms only, no explanation or commentary\n   - IMPORTANT: Synonyms MUST match the same grammatical FAMILY as "{word}"\n   - Example: If "{word}" is a phrasal verb, give phrasal verb synonyms\n   - Example: If "{word}" is an idiom, give idiomatic expression synonyms\n\n2. CONTEXT: A natural sentence (12-15 words) using EXACTLY "{word}" in British English\n   ⛔ CRITICAL: You MUST use the EXACT word/phrase "{word}" in your sentence\n   ⛔ DO NOT use synonyms - use "{word}" EXACTLY as written\n   ⛔ DO NOT substitute with similar words\n   ✅ EXAMPLE: If word is "suck at", sentence MUST contain "suck at" or "sucked at"\n   ✅ EXAMPLE: If word is "keep in check", sentence MUST contain "keep in check"\n   - The sentence should demonstrate correct grammatical function\n   - Make it sound natural and conversational\n\n3. FAMILY: Choose ONE that matches the PRIMARY grammatical function:\n   - Noun: Names a thing/person/concept\n   - Adjective: Describes a noun\n   - Adverb: Modifies verb/adjective (often ends in -ly)\n   - Verb: Action or state word\n   - Phrasal Verb: Verb + preposition (give up, look after)\n   - Idiom: Fixed expression with non-literal meaning (piece of cake, break the ice)\n   - Preposition: Word showing relationship (in, on, at, by, with, about)\n   - Chunk: Multi-word expression or collocation\n\nREMINDER: The context sentence MUST include "{word}" exactly - no synonyms!\n\nRespond ONLY in this exact JSON format (no markdown, no backticks):\n{\n  "synonyms": "synonym1, synonym2, synonym3",\n  "context": "Example sentence with {word} here.",\n  "family": "Noun",\n  "usage": "very common|common|uncommon|rare",\n  "alternative": "more commonly used word/phrase, or empty string if already very common"\n}';
 
         // 🆕 V15.18: celebration burst (no library). 'small' = understood/found, 'big' = used correctly
+        // 🆕 V17.0: soft session sounds, synthesised (no files)
+        let _audioCtx = null;
+        function playTone(kind = 'tap') {
+            try {
+                if (localStorage.getItem('session_sound') === 'off') return;
+                _audioCtx = _audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+                const ctx = _audioCtx; if (ctx.state === 'suspended') ctx.resume();
+                const seq = { tap: [[660, 0, 0.06]], flag: [[520, 0, 0.08], [390, 0.08, 0.1]],
+                    step: [[523, 0, 0.12], [659, 0.1, 0.12], [784, 0.2, 0.22]],
+                    done: [[523, 0, 0.12], [659, 0.11, 0.12], [784, 0.22, 0.12], [1047, 0.33, 0.45]] }[kind] || [[660, 0, 0.06]];
+                const t0 = ctx.currentTime + 0.01;
+                for (const [f, at, dur] of seq) {
+                    const o = ctx.createOscillator(), g = ctx.createGain();
+                    o.type = 'sine'; o.frequency.value = f;
+                    g.gain.setValueAtTime(0.0001, t0 + at);
+                    g.gain.exponentialRampToValueAtTime(0.12, t0 + at + 0.015);
+                    g.gain.exponentialRampToValueAtTime(0.0001, t0 + at + dur);
+                    o.connect(g).connect(ctx.destination); o.start(t0 + at); o.stop(t0 + at + dur + 0.02);
+                }
+            } catch (e) {}
+        }
+        const LEVEL_RANK = { Passive: 1, Emerging: 2, Active: 3 };
+
         function celebrate(kind = 'small') {
             if (typeof document === 'undefined' || !document.body.animate) return;
             const big = kind === 'big';
@@ -334,7 +357,7 @@ ALTER TABLE vocabulary_v4
             function queueVerify(list) {
                 if (!verifyReady) return;
                 for (const w of list || []) {
-                    if (!w || !w.id || w.verify_status === 'user' || w.verify_status === 'auto' || w.verify_status === 'review') continue;
+                    if (!w || !w.id || w.verify_status) continue;
                     if (!verifyQueueRef.current.some(x => x.id === w.id)) verifyQueueRef.current.push(w);
                 }
                 runVerifyQueue();
@@ -346,10 +369,23 @@ ALTER TABLE vocabulary_v4
                     const w0 = verifyQueueRef.current.shift();
                     try {
                         const { data: w } = await supabase.from('vocabulary_v4').select('id, vocabulary, synonyms, context, family, usage_level, verify_status').eq('id', w0.id).single();
-                        if (!w || w.verify_status || !(w.synonyms || w.context)) continue; // incomplete words are handled by ✨
-                        const r = await verifyStoredWord(w, aiAsk);
-                        const patch = { verify_status: r.status, verify_notes: r.issues.length ? JSON.stringify(r.issues) : null, verified_at: new Date().toISOString() };
-                        if (r.usageFix) patch.usage_level = r.usageFix;
+                        if (!w || w.verify_status) continue;
+                        let patch;
+                        const empty = ['synonyms', 'context', 'family'].filter(k => !String(w[k] || '').trim());
+                        if (empty.length) {
+                            // 🆕 V17.0: empty fields are filled in the background (nothing to lose); what you wrote is kept
+                            const r = await enrichWord(w.vocabulary, w, aiAsk, { keep: ['synonyms', 'context', 'family', 'usage_level'].filter(k => !empty.includes(k)) });
+                            if (r.check.issues.some(i => i.field === 'all')) continue; // the check itself failed: try again another time
+                            patch = { verify_status: r.status, verify_notes: r.check.issues.length ? JSON.stringify(r.check.issues) : null, verified_at: new Date().toISOString() };
+                            for (const k of empty) if (r.data[k]) patch[k] = r.data[k];
+                            if (r.data.usage_level && (!w.usage_level || r.sources.usage_level.startsWith('measured'))) patch.usage_level = r.data.usage_level;
+                            patch.ai_source = 'auto-fill';
+                        } else {
+                            const r = await verifyStoredWord(w, aiAsk);
+                            if (r.issues.some(i => i.field === 'all')) continue;
+                            patch = { verify_status: r.status, verify_notes: r.issues.length ? JSON.stringify(r.issues) : null, verified_at: new Date().toISOString() };
+                            if (r.usageFix) patch.usage_level = r.usageFix;
+                        }
                         await supabase.from('vocabulary_v4').update(patch).eq('id', w.id);
                         setWords(prev => prev.map(x => x.id === w.id ? { ...x, ...patch } : x));
                         console.log(`[Verify] "${w.vocabulary}" → ${r.status}`, r.issues);
@@ -466,8 +502,17 @@ ALTER TABLE vocabulary_v4
                 const planIds = [...new Set(plan.steps.flatMap(st => st.ids))];
                 if (planIds.length) {
                     const { data: pw } = await supabase.from('vocabulary_v4').select('*').in('id', planIds);
-                    toReview = (pw || []).filter(w => (verifyReady && w.verify_status === 'review') || !w.synonyms || !w.context || !w.family);
+                    const onlyFailed = w => { try { const n = JSON.parse(w.verify_notes || '[]'); return n.length > 0 && n.every(i => i.field === 'all'); } catch (e) { return false; } };
+                    for (const w of pw || []) if (w.verify_status === 'review' && onlyFailed(w)) {
+                        w.verify_status = null; w.verify_notes = null;
+                        supabase.from('vocabulary_v4').update({ verify_status: null, verify_notes: null }).eq('id', w.id).then(() => {});
+                    }
                     queueVerify(pw || []);
+                }
+                // 🆕 V17.0: everything flagged ⚠ (not only today's words) is tidied up after the session
+                if (verifyReady) {
+                    const { data: rv } = await supabase.from('vocabulary_v4').select('*').eq('verify_status', 'review').is('deleted_at', null).limit(50);
+                    toReview = rv || [];
                 }
                 const todayState = {
                     plan, status, names, toReview,
@@ -487,13 +532,113 @@ ALTER TABLE vocabulary_v4
                 todayRunRef.current = true;
                 todayStepRef.current = step;
                 clearTimeout(todayAutoRef.current);
+                setSessionOn(true);
+                setSessionView({ type: 'loading', title: step.title, icon: step.icon });
+                setShowToday(false);
                 const { data } = await supabase.from('vocabulary_v4').select('*').in('id', step.ids).is('deleted_at', null);
                 const list = data || [];
-                if (!list.length) return;
-                setShowToday(false);
-                if (step.exercise === 'talk-text') openTalkPreset(list, 'text');
-                else if (step.exercise === 'talk-voice') openTalkPreset(list, 'voice');
-                else await launchExerciseWithWords(step.exercise, list);
+                if (!list.length) { setSessionView(null); sessionStepEnded(); return; }
+                sessionBeforeRef.current = Object.fromEntries(list.map(w => [w.id, w.difficulty]));
+                sessionStepStartRef.current = Date.now();
+                if (step.exercise === 'talk-text' || step.exercise === 'talk-voice') {
+                    autoStartLiveRef.current = true;
+                    openTalkPreset(list, step.exercise === 'talk-voice' ? 'voice' : 'text');
+                } else await launchExerciseWithWords(step.exercise, list);
+            }
+            function readSessionStore(key, fallback) {
+                try { const v = JSON.parse(localStorage.getItem(key) || 'null'); if (v && v.day === localDay()) return v; } catch (e) {}
+                return { day: localDay(), ...fallback };
+            }
+            function sessionElapsedMs() {
+                const t = readSessionStore('session_time', { ms: 0 });
+                return t.ms + (sessionStepStartRef.current ? Date.now() - sessionStepStartRef.current : 0);
+            }
+            function closeSessionStepClock() {
+                if (!sessionStepStartRef.current) return 0;
+                const add = Date.now() - sessionStepStartRef.current;
+                const t = readSessionStore('session_time', { ms: 0 });
+                localStorage.setItem('session_time', JSON.stringify({ ...t, ms: t.ms + add }));
+                sessionStepStartRef.current = 0;
+                return add;
+            }
+            function nextSessionStep(t, fromIdx = -1) {
+                const skipped = readSessionStore('session_skipped', { keys: [] }).keys;
+                return t.plan.steps.findIndex((st, i) => i > fromIdx && !t.status[i].done && !skipped.includes(st.key))
+                    ?? -1;
+            }
+            async function sessionStepEnded() {
+                const ran = todayStepRef.current;
+                const ms = closeSessionStepClock();
+                setSessionView({ type: 'loading', title: 'Saving…', icon: '⏳' });
+                const t = await loadToday();
+                if (!t || !ran) { setSessionView(null); setSessionOn(false); return; }
+                const idx = t.plan.steps.findIndex(st => st.key === ran.key);
+                const finished = idx >= 0 && t.status[idx].done;
+                // level changes in this step
+                let ups = 0;
+                const ids = Object.keys(sessionBeforeRef.current);
+                if (ids.length) {
+                    const { data: after } = await supabase.from('vocabulary_v4').select('id, difficulty').in('id', ids);
+                    for (const w of after || []) if ((LEVEL_RANK[w.difficulty] || 0) > (LEVEL_RANK[sessionBeforeRef.current[w.id]] || 0)) ups++;
+                }
+                const tot = readSessionStore('session_totals', { ups: 0, words: 0 });
+                if (finished) localStorage.setItem('session_totals', JSON.stringify({ ...tot, ups: tot.ups + ups, words: tot.words + ran.ids.length }));
+                const nextIdx = nextSessionStep(t);
+                const stats = { words: ran.ids.length, practised: idx >= 0 ? t.status[idx].practised : 0, minutes: Math.max(1, Math.round(ms / 60000)), ups };
+                if (!finished) { setSessionView({ type: 'incomplete', ran, stats, t, nextIdx }); return; }
+                if (nextIdx === -1) { endSession(t); return; }
+                playTone('step'); celebrate('small');
+                const timeUp = sessionElapsedMs() >= t.plan.minutes * 60000;
+                setSessionView({ type: 'complete', ran, stats, t, next: t.plan.steps[nextIdx], nextIdx, timeUp });
+            }
+            function endSession(t) {
+                playTone('done'); celebrate('big');
+                const tot = readSessionStore('session_totals', { ups: 0, words: 0 });
+                todayRunRef.current = false;
+                setSessionView({ type: 'end', t, minutes: Math.max(1, Math.round(sessionElapsedMs() / 60000)), ups: tot.ups, words: tot.words });
+            }
+            function sessionContinue(step, { write = false } = {}) {
+                playTone('tap');
+                voiceSwapRef.current = write;
+                startTodayStep(write ? { ...step, exercise: 'talk-text' } : step);
+            }
+            function skipSessionStep(t, key) {
+                const sk = readSessionStore('session_skipped', { keys: [] });
+                localStorage.setItem('session_skipped', JSON.stringify({ ...sk, keys: [...new Set([...sk.keys, key])] }));
+                const n = nextSessionStep(t);
+                if (n === -1) endSession(t); else sessionContinue(t.plan.steps[n]);
+            }
+            function pauseSession() {
+                sessionPausingRef.current = true;
+                closeSessionStepClock();
+                todayRunRef.current = false;
+                autoStartLiveRef.current = false;
+                setShowFlashcards(false); setShowTranslation(false); setShowSelection(false); setShowGuesswork(false); setShowDictation(false); setShowWriting(false);
+                if (showLiveModal) closeLiveModal();
+                setSessionOn(false); setSessionView(null);
+                setTimeout(() => { sessionPausingRef.current = false; loadToday(); }, 400);
+            }
+            function closeSessionScreen() {
+                setSessionOn(false); setSessionView(null); todayRunRef.current = false;
+            }
+            function currentSessionWord() {
+                if (showFlashcards) return flashcardWords[flashcardIndex];
+                if (showTranslation) return translationWords[translationIndex];
+                return null;
+            }
+            async function flagWord(w) {
+                if (!w || !verifyReady) return;
+                const patch = { verify_status: 'review', verify_notes: JSON.stringify([{ field: 'you', problem: 'Flagged by you during practice' }]), verified_at: new Date().toISOString() };
+                await supabase.from('vocabulary_v4').update(patch).eq('id', w.id);
+                setWords(prev => prev.map(x => x.id === w.id ? { ...x, ...patch } : x));
+                playTone('flag'); setFlagPulse(true); setTimeout(() => setFlagPulse(false), 1200);
+            }
+            function startTidyUp(list) {
+                if (!list || !list.length) return;
+                setShowToday(false); closeSessionScreen();
+                reviewFromTodayRef.current = true;
+                reviewQueueRef.current = list.slice(1);
+                openWordWithVerify(list[0]);
             }
             function openTalkPreset(list, mode) {
                 livePresetRef.current = list;
@@ -1348,8 +1493,10 @@ WRITTEN CHAT RULES:
                         if (res) ok++;
                     }
                     setLiveEval(prev => ({ ...prev, saving: false, saved: ok, failed: items.length - ok }));
-                    if (liveMode === 'voice') localStorage.setItem('talk_voice_done', localDay()); // 🆕 V16.3
-                    loadToday();
+                    if (liveMode === 'voice' || voiceSwapRef.current) localStorage.setItem('talk_voice_done', localDay()); // 🆕 V16.3
+                    voiceSwapRef.current = false;
+                    if (todayRunRef.current) setTimeout(() => closeLiveModal(), 900); // 🆕 V17.0: next step
+                    else loadToday();
                     return;
                 }
                 const changes = liveEval.rows.filter(r => r.apply && r.proposed && r.proposed !== r.current);
@@ -2222,34 +2369,51 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const todayStepRef = useRef(null);
             const todayAutoRef = useRef(null);
             const reviewFromTodayRef = useRef(false); // 🆕 V16.10: word opened from Today's ⚠ list
+            // 🆕 V17.0: guided session
+            const [sessionOn, setSessionOn] = useState(false);
+            const [sessionView, setSessionView] = useState(null); // loading | complete | incomplete | end
+            const [sessionSound, setSessionSound] = useState(() => localStorage.getItem('session_sound') !== 'off');
+            const [sessionTick, setSessionTick] = useState(0);
+            const [flagPulse, setFlagPulse] = useState(false);
+            const sessionStepStartRef = useRef(0);
+            const sessionBeforeRef = useRef({});
+            const sessionPausingRef = useRef(false);
+            const voiceSwapRef = useRef(false);
+            const autoStartLiveRef = useRef(false);
+            const reviewQueueRef = useRef([]);
+            const [showDataMenu, setShowDataMenu] = useState(false);
             const exerciseOpen = showFlashcards || showTranslation || showLiveModal || showSelection || showGuesswork || showDictation || showWriting;
             const exerciseWasOpenRef = useRef(false);
             const editWasOpenRef = useRef(false);
             useEffect(() => {
-                if (editWasOpenRef.current && !showAddModal && reviewFromTodayRef.current) {
-                    reviewFromTodayRef.current = false;
-                    setShowToday(true);
+                if (editWasOpenRef.current && !showAddModal) {
+                    // 🆕 V17.0: tidy-up goes word after word, then back to Today
+                    if (reviewQueueRef.current.length) {
+                        const nextW = reviewQueueRef.current.shift();
+                        setTimeout(() => openWordWithVerify(nextW), 250);
+                    } else if (reviewFromTodayRef.current) {
+                        reviewFromTodayRef.current = false;
+                        loadToday().then(() => setShowToday(true));
+                    }
                 }
                 editWasOpenRef.current = showAddModal;
             }, [showAddModal]);
             useEffect(() => {
-                if (exerciseWasOpenRef.current && !exerciseOpen && todayRunRef.current) {
-                    // 🆕 V16.10: step finished → show Today for a moment, then start the next step by itself
-                    const ran = todayStepRef.current;
-                    loadToday().then(t => {
-                        setShowToday(true);
-                        if (!t || !ran) return;
-                        const steps = t.plan.steps;
-                        const idx = steps.findIndex(st => st.key === ran.key);
-                        const finished = idx >= 0 && t.status[idx] && t.status[idx].done;
-                        const nextIdx = steps.findIndex((st, i) => !t.status[i].done);
-                        if (!finished || nextIdx === -1) return;
-                        clearTimeout(todayAutoRef.current);
-                        todayAutoRef.current = setTimeout(() => {
-                            if (todayRunRef.current) startTodayStep(steps[nextIdx]);
-                        }, 1800);
-                    });
+                if (!sessionOn) return;
+                const t = setInterval(() => setSessionTick(x => x + 1), 15000);
+                return () => clearInterval(t);
+            }, [sessionOn]);
+            useEffect(() => {
+                // Today's Talk steps start straight away, no set-up screen
+                if (autoStartLiveRef.current && showLiveModal && liveFilter === 'preset') {
+                    autoStartLiveRef.current = false;
+                    startLiveSession('preset');
                 }
+            }, [showLiveModal, liveFilter, liveMode]);
+            useEffect(() => {
+                // 🆕 V17.0: the session screen covers the swap between exercises — nothing flashes
+                if (exerciseOpen && sessionView && sessionView.type === 'loading') setTimeout(() => setSessionView(v => (v && v.type === 'loading') ? null : v), 350);
+                if (exerciseWasOpenRef.current && !exerciseOpen && todayRunRef.current && !sessionPausingRef.current) sessionStepEnded();
                 exerciseWasOpenRef.current = exerciseOpen;
             }, [exerciseOpen]);
             const [writingWords, setWritingWords] = useState([]);
@@ -2370,7 +2534,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                                 }
                             }, 500);
                         } else {
-                            alert('🎉 Exercise completed!');
+                            if (!todayRunRef.current) alert('🎉 Exercise completed!');
                             setShowDictation(false);
                             setDictationWords([]);
                             setDictationIndex(0);
@@ -2380,7 +2544,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                             setDictationDifficulty('');
                             setDictationPlayCount(0);
                             setDictationPlaySpeed('normal');
-                            setShowExercisesModal(true);
+                            if (!todayRunRef.current) setShowExercisesModal(true);
                         }
                     }
                 };
@@ -2436,7 +2600,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                             setGuessworkAttempts(0);
                             setGuessworkAIResult(null);
                         } else {
-                            alert('🎉 Exercise completed!');
+                            if (!todayRunRef.current) alert('🎉 Exercise completed!');
                             setShowGuesswork(false);
                             setGuessworkWords([]);
                             setGuessworkIndex(0);
@@ -2445,7 +2609,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                             setGuessworkDifficulty('');
                             setGuessworkAttempts(0);
                             setGuessworkAIResult(null);
-                            setShowExercisesModal(true);
+                            if (!todayRunRef.current) setShowExercisesModal(true);
                         }
                     }
                 };
@@ -2499,7 +2663,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                             // Generate translation for next word
                             await generateSpanishTranslation(translationWords[nextIndex].context);
                         } else {
-                            alert('🎉 Exercise completed!');
+                            if (!todayRunRef.current) alert('🎉 Exercise completed!');
                             setShowTranslation(false);
                             setTranslationWords([]);
                             setTranslationIndex(0);
@@ -2509,7 +2673,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                             setTranslationDifficulty('');
                             setTranslationAttempts(0);
                             setTranslationAIResult(null);
-                            setShowExercisesModal(true);
+                            if (!todayRunRef.current) setShowExercisesModal(true);
                         }
                     }
                 };
@@ -3567,6 +3731,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                     else if (emptyFilter === 'UsageRare') query = query.eq('usage_level', 'rare');
                     // 🆕 V14.98: records whose vocabulary carries slash or bracket notation
                     else if (emptyFilter === 'Malformed') query = query.or(MALFORMED_VOCAB_OR);
+                    else if (emptyFilter === 'ToReview') query = query.eq('verify_status', 'review');
 
                     const { data, count, error } = await query
                         .order('created_at', { ascending: false })
@@ -4237,6 +4402,7 @@ Return ONLY valid JSON, no explanation.` }],
                     else if (emptyFilter === 'UsageRare') query = query.eq('usage_level', 'rare');
                     // 🆕 V14.98: records whose vocabulary carries slash or bracket notation
                     else if (emptyFilter === 'Malformed') query = query.or(MALFORMED_VOCAB_OR);
+                    else if (emptyFilter === 'ToReview') query = query.eq('verify_status', 'review');
 
                     const { data, error } = await query.order('created_at', { ascending: false });
                     
@@ -6181,6 +6347,7 @@ Output raw JSON only. No markdown fences, no commentary, no explanation before o
                     else if (emptyFilter === 'UsageRare') query = query.eq('usage_level', 'rare');
                     // 🆕 V14.98: records whose vocabulary carries slash or bracket notation
                     else if (emptyFilter === 'Malformed') query = query.or(MALFORMED_VOCAB_OR);
+                    else if (emptyFilter === 'ToReview') query = query.eq('verify_status', 'review');
 
                     // 🆕 V14.81: on the upgrade path every Groq-filled record is a candidate, blanks
                     // or not. Everywhere else "pending" still means missing at least one field, which
@@ -7529,34 +7696,26 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                         {/* 🆕 V14.96: header corner cluster — review round-trip beside the AI status
                             badge, absolutely positioned so the filter row keeps its own space */}
                         <div className="relative z-40 flex flex-wrap items-center justify-center gap-1.5 px-2 pt-2 pb-1 sm:p-0 sm:absolute sm:top-2 sm:right-3 lg:top-3 lg:right-5 sm:justify-end sm:max-w-[calc(100%-1.5rem)]">
-                            <button
-                                type="button"
-                                onClick={exportForReview}
-                                disabled={words.length === 0}
-                                title={`Copy up to ${REVIEW_EXPORT_LIMIT} records from the current filter, with review instructions, for checking in an external AI`}
-                                className={REVIEW_BTN}
-                            >
-                                {reviewExported ? '✓ Copied' : `📤 Export (${Math.min(words.length, REVIEW_EXPORT_LIMIT)})`}
-                            </button>
-                            <button
-                                type="button"
-                                onClick={openReviewImport}
-                                title="Paste an external AI's corrections back in"
-                                className={REVIEW_BTN}
-                            >
-                                📥 Import
-                            </button>
                             {memoryState === 'ready' && (
-                                <button type="button" onClick={() => { loadToday(); setShowToday(true); }}
-                                    title="Your practice for today"
-                                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[10px] lg:text-xs font-black whitespace-nowrap transition-colors ${today && today.status.some(x => !x.done) ? 'bg-orange-500/15 text-orange-300 border-orange-400/50 hover:bg-orange-500/25 animate-pulse' : 'bg-teal-500/15 text-teal-300 border-teal-400/50 hover:bg-teal-500/25'}`}>
-                                    📅 Today{today ? ` · ${today.status.filter(x => x.done).length}/${today.plan.steps.length} ✓` : ''}{today && today.streak ? ` · 🔥${today.streak}` : ''}
-                                </button>
+                                (() => {
+                                    const total = today ? today.plan.steps.length : 0;
+                                    const done = today ? today.status.filter(x => x.done).length : 0;
+                                    const started = done > 0 && done < total;
+                                    const pct = total ? done / total : 0;
+                                    return (
+                                    <button type="button" onClick={() => { loadToday(); setShowToday(true); }}
+                                        title={`TODAY'S SESSION\nYour guided practice for today: ${total} steps (recognise → recall → produce → use in conversation), about ${dailyMinutes} min.\n\n• Ring / ${done}/${total}: steps finished today\n• 🔥 ${today ? today.streak : 0}: days in a row you have practised${started ? '\n\nTap to resume where you left off.' : ''}`}
+                                        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[10px] lg:text-xs font-black whitespace-nowrap transition-colors ${today && done < total ? 'bg-orange-500/15 text-orange-300 border-orange-400/50 hover:bg-orange-500/25' : 'bg-teal-500/15 text-teal-300 border-teal-400/50 hover:bg-teal-500/25'}`}>
+                                        <svg width="16" height="16" viewBox="0 0 20 20" className="-rotate-90"><circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" strokeOpacity="0.25" strokeWidth="3" /><circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeDasharray={`${pct * 50.3} 50.3`} style={{ transition: 'stroke-dasharray .6s' }} /></svg>
+                                        {started ? `▶ Resume ${done}/${total}` : `Today ${done}/${total}`}{today && today.streak ? ` · 🔥 ${today.streak}` : ''}
+                                    </button>
+                                    );
+                                })()
                             )}
                             <button
                                 type="button"
                                 onClick={() => setShowGeminiInfo(true)}
-                                title="Which AI is handling your features — click for details"
+                                title={`AI USAGE TODAY (counted from calls already made — checking costs nothing)\n\n✨ ${aiDailyCounts.gemini}/20 — Gemini text requests used today. The free tier allows about 20 a day; when they run out, Groq takes over.\n⚡ — Groq requests (main AI: tutor chat, checks, fills). Shows what is left when Groq reports it.\n🔊 — Groq voice readings left today (about 100 a day). When they run out, the browser voice is used.\n\nClick for details of which AI does what.`}
                                 className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[10px] lg:text-xs font-black whitespace-nowrap transition-colors ${
                                     geminiQuota.exhausted
                                         ? 'bg-orange-500/15 text-orange-300 border-orange-400/50 hover:bg-orange-500/25'
@@ -7575,7 +7734,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v16.10</span>
+                                        English Booster <span className="version-text">v17.0</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -7734,32 +7893,43 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         value="Malformed"
                                         title="Vocabulary containing / or ( — the AI treats the notation as literal text, so these are skipped by batch fill and need correcting by hand"
                                     >⚠️ Malformed vocabulary</option>
+                                    <option value="ToReview" title="Words flagged by the data check or by you during practice">⚠ To review</option>
                                 </select>
                                 {/* 🆕 V14.96: Export/Import moved out of the filter row to the header corner */}
 
                                 {/* 🆕 V14.78: batch AI fill for the current filtered list
                                     🆕 V14.79: hidden entirely when nothing is pending, rather than shown disabled */}
-                                {batchPendingTotal > 0 && (
-                                    <div className="flex items-center gap-2 flex-1 sm:flex-initial">
+                                {(
+                                    <div className="relative flex items-center gap-2 flex-1 sm:flex-initial">
+                                        {/* 🆕 V17.0: everything about word data in one menu */}
                                         <button
-                                            onClick={() => {
-                                                // 🆕 V14.81: choose the model before spending any quota
-                                                setBatchModelChoice(batchModelChoice
-                                                    || (geminiApiKey.trim() ? 'gemini' : 'groq'));
-                                                setShowBatchChooser(true);
-                                            }}
-                                            disabled={batchRunning}
-                                            title={`Fill up to ${BATCH_SIZE} records with Gemini, about 6 seconds apart (2-3 minutes)`}
-                                            className={`p-2 lg:p-2.5 rounded-xl text-xs font-bold uppercase whitespace-nowrap transition-colors ${
-                                                batchRunning
-                                                    ? 'bg-purple-600/40 text-purple-200 cursor-wait'
-                                                    : 'bg-purple-600/20 text-purple-300 border border-purple-500/40 hover:bg-purple-600/30'
-                                            }`}
+                                            onClick={() => setShowDataMenu(v => !v)}
+                                            title="Word data tools for the words in the current list: fill missing data, see words to review, or check them with an external AI"
+                                            className={`p-2 lg:p-2.5 rounded-xl text-xs font-bold uppercase whitespace-nowrap transition-colors ${batchRunning ? 'bg-purple-600/40 text-purple-200 cursor-wait' : 'bg-purple-600/20 text-purple-300 border border-purple-500/40 hover:bg-purple-600/30'}`}
                                         >
-                                            {batchRunning
-                                                ? '✨ Filling…'
-                                                : `✨ Fill ${Math.min(BATCH_SIZE, batchPendingTotal)} of ${batchPendingTotal.toLocaleString()} pending`}
+                                            {batchRunning ? '✨ Filling…' : <>🧹 Word data {batchPendingTotal > 0 && <span className="ml-1 px-1.5 rounded-full bg-purple-500/40 text-white">{batchPendingTotal.toLocaleString()}</span>} ▾</>}
                                         </button>
+                                        {showDataMenu && (
+                                            <>
+                                            <div className="fixed inset-0 z-40" onClick={() => setShowDataMenu(false)} />
+                                            <div className="absolute left-0 top-full mt-2 z-50 w-80 max-w-[90vw] rounded-2xl border border-white/10 bg-slate-900 shadow-2xl p-2 space-y-1 normal-case" style={{ animation: 'ebPop .18s ease-out' }}>
+                                                {[
+                                                    { icon: '✨', label: batchPendingTotal > 0 ? `Fill ${Math.min(BATCH_SIZE, batchPendingTotal)} of ${batchPendingTotal.toLocaleString()} with missing data` : 'Fill missing data', desc: 'In-app AI + dictionary, checked. Only empty fields are filled.', disabled: batchPendingTotal === 0 || batchRunning,
+                                                      run: () => { setBatchModelChoice(batchModelChoice || (geminiApiKey.trim() ? 'gemini' : 'groq')); setShowBatchChooser(true); } },
+                                                    { icon: '⚠', label: 'Show words to review', desc: 'Words flagged by the check or by you (🚩). Same as the "To review" filter.', run: () => setEmptyFilter('ToReview') },
+                                                    { icon: '🤖', label: `Copy ${Math.min(words.length, REVIEW_EXPORT_LIMIT)} for an external AI`, desc: 'Copies the first words of this list with instructions, to paste into Perplexity or ChatGPT.', disabled: words.length === 0, run: exportForReview },
+                                                    { icon: '📥', label: 'Paste the external AI\'s corrections', desc: 'Shows every change before applying it.', run: openReviewImport }
+                                                ].map(item => (
+                                                    <button key={item.label} type="button" disabled={item.disabled} onClick={() => { setShowDataMenu(false); item.run(); }}
+                                                        className="w-full text-left p-2.5 rounded-xl hover:bg-white/5 disabled:opacity-40 disabled:hover:bg-transparent flex gap-3">
+                                                        <span className="text-lg">{item.icon}</span>
+                                                        <span><span className="block text-sm font-bold text-white">{item.label}</span><span className="block text-xs text-slate-400">{item.desc}</span></span>
+                                                    </button>
+                                                ))}
+                                                {reviewExported && <div className="text-xs text-green-300 px-2">✓ Copied to the clipboard</div>}
+                                            </div>
+                                            </>
+                                        )}
                                         {/* 🆕 V14.82: Gemini specifically — it is the one with a real daily limit */}
                                         {aiDailyCounts.gemini > 0 && (
                                             <span className="text-[10px] text-blue-400/70 whitespace-nowrap" title="Successful Gemini calls today, across all features. Gemini has a small free daily quota; Groq does not. Resets at midnight US Pacific.">
@@ -7966,7 +8136,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     </main>
 
                     {showSettings && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md`}>
                             <div className="glass-card p-10 rounded-[2.5rem] w-full max-w-2xl border-indigo-500/30 max-h-[90vh] overflow-y-auto custom-scroll">
                                 <h2 className="text-2xl font-black mb-8 main-gradient uppercase text-center italic">Booster Control</h2>
                                 <div className="space-y-6">
@@ -8316,7 +8486,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.59: Exercises Modal */}
                     {showExercisesModal && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md`}>
                             <div className="glass-card p-10 rounded-[2.5rem] w-full max-w-3xl max-h-[90vh] overflow-y-auto">
                                 <div className="flex justify-between items-center mb-8">
                                     <h2 className="text-2xl font-black main-gradient uppercase text-center italic">🏋️ Choose Exercise</h2>
@@ -9999,7 +10169,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.2: RECYCLE BIN MODAL */}
                     {showRecycleBin && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md`}>
                             <div className="glass-card p-10 rounded-[2.5rem] w-full max-w-4xl border-red-500/30 max-h-[80vh] flex flex-col">
                                 <div className="flex justify-between items-center mb-6">
                                     <h2 className="text-2xl font-black main-gradient uppercase text-center italic">🗑️ Recycle Bin (48h)</h2>
@@ -10072,7 +10242,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.21: CHANGE HISTORY MODAL */}
                     {showChangeHistory && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md`}>
                             {/* 🆕 V14.95: wider on desktop, and less padding on mobile so the usable
                                 width goes to the text rather than the frame */}
                             <div className="glass-card p-5 sm:p-8 lg:p-10 rounded-[2.5rem] w-full max-w-6xl border-blue-500/30 max-h-[85vh] flex flex-col">
@@ -10215,7 +10385,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.13: FLASHCARDS with consistent UI */}
                     {showFlashcards && flashcardWords.length > 0 && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto`}>
                             <div className="w-full max-w-4xl my-2 sm:my-8">
                                 <ExerciseHeader
                                     title="🎴 Flashcards"
@@ -10423,7 +10593,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     
                     {/* 🆕 V11.13: DICTATION with consistent UI */}
                     {showDictation && dictationWords.length > 0 && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto`}>
                             <div className="w-full max-w-4xl my-2 sm:my-8">
                                 <ExerciseHeader
                                     title="🎤 Dictation"
@@ -10547,7 +10717,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                                 setDictationPlayCount(0);
                                                                 setDictationPlaySpeed('normal');
                                                             } else {
-                                                                alert('🎉 Exercise completed!');
+                                                                if (!todayRunRef.current) alert('🎉 Exercise completed!');
                                                                 setShowDictation(false);
                                                                 setDictationWords([]);
                                                                 setDictationIndex(0);
@@ -10557,7 +10727,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                                 setDictationDifficulty('');
                                                                 setDictationPlayCount(0);
                                                                 setDictationPlaySpeed('normal');
-                                                                setShowExercisesModal(true);
+                                                                if (!todayRunRef.current) setShowExercisesModal(true);
                                                             }
                                                         }
                                                     }
@@ -10607,7 +10777,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             setDictationPlayCount(0);
                                                             setDictationPlaySpeed('normal');
                                                         } else {
-                                                            alert('🎉 Exercise completed!');
+                                                            if (!todayRunRef.current) alert('🎉 Exercise completed!');
                                                             setShowDictation(false);
                                                             setDictationWords([]);
                                                             setDictationIndex(0);
@@ -10617,7 +10787,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             setDictationDifficulty('');
                                                             setDictationPlayCount(0);
                                                             setDictationPlaySpeed('normal');
-                                                            setShowExercisesModal(true);
+                                                            if (!todayRunRef.current) setShowExercisesModal(true);
                                                         }
                                                     }}
                                                     className="px-6 bg-slate-700 hover:bg-slate-600 text-white py-4 rounded-2xl font-black uppercase text-sm"
@@ -10762,7 +10932,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             setDictationExplanations(null); setDictationDiff(null); setDictationNoticeCount(0);
                                                             setDictationPopup(null);
                                                         } else {
-                                                            alert('🎉 Exercise completed!');
+                                                            if (!todayRunRef.current) alert('🎉 Exercise completed!');
                                                             setShowDictation(false);
                                                             setDictationWords([]);
                                                             setDictationIndex(0);
@@ -10798,7 +10968,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.13: SELECTION with consistent UI */}
                     {showSelection && selectionWords.length > 0 && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto`}>
                             <div className="w-full max-w-4xl my-2 sm:my-8">
                                 <ExerciseHeader
                                     title="✓ Selection"
@@ -10952,7 +11122,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     }
                                                     setSelectionOptions(nextOptions);
                                                 } else {
-                                                    alert('🎉 Exercise completed!');
+                                                    if (!todayRunRef.current) alert('🎉 Exercise completed!');
                                                     setShowSelection(false);
                                                     setSelectionWords([]);
                                                     setSelectionIndex(0);
@@ -10962,7 +11132,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     setSelectionDifficulty('');
                                                     setSelectionWrongAnswers([]);
                                                     setSelectionExplanation('');
-                                                    setShowExercisesModal(true);
+                                                    if (!todayRunRef.current) setShowExercisesModal(true);
                                                 }
                                             }}
                                             className="w-full bg-slate-700 hover:bg-slate-600 text-white py-3 sm:py-4 rounded-xl sm:rounded-2xl font-black uppercase text-sm"
@@ -11052,7 +11222,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         }
                                                         setSelectionOptions(nextOptions);
                                                     } else {
-                                                        alert('🎉 Exercise completed!');
+                                                        if (!todayRunRef.current) alert('🎉 Exercise completed!');
                                                         setShowSelection(false);
                                                         setSelectionWords([]);
                                                         setSelectionIndex(0);
@@ -11062,7 +11232,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         setSelectionDifficulty('');
                                                         setSelectionWrongAnswers([]);
                                                         setSelectionExplanation('');
-                                                        setShowExercisesModal(true);
+                                                        if (!todayRunRef.current) setShowExercisesModal(true);
                                                     }
                                                 }}
                                                 className="w-full bg-green-600 hover:bg-green-500 text-white py-3 sm:py-4 rounded-xl sm:rounded-2xl font-black uppercase text-sm"
@@ -11086,7 +11256,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.16: GUESSWORK EXERCISE MODAL */}
                     {showGuesswork && guessworkWords.length > 0 && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto`}>
                             <div className="w-full max-w-4xl my-2 sm:my-8">
                                 {/* Header */}
                                 <ExerciseHeader
@@ -11235,7 +11405,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             setGuessworkDifficulty('');
                                                             setGuessworkAIResult(null);
                                                         } else {
-                                                            alert('🎉 Exercise completed!');
+                                                            if (!todayRunRef.current) alert('🎉 Exercise completed!');
                                                             setShowGuesswork(false);
                                                             setGuessworkWords([]);
                                                             setGuessworkIndex(0);
@@ -11244,7 +11414,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             setGuessworkAttempts(0);
                                                             setGuessworkDifficulty('');
                                                             setGuessworkAIResult(null);
-                                                            setShowExercisesModal(true);
+                                                            if (!todayRunRef.current) setShowExercisesModal(true);
                                                         }
                                                     }
                                                 }
@@ -11318,7 +11488,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         setGuessworkAttempts(0);
                                                         setGuessworkAIResult(null);
                                                     } else {
-                                                        alert('🎉 Exercise completed!');
+                                                        if (!todayRunRef.current) alert('🎉 Exercise completed!');
                                                         setShowGuesswork(false);
                                                         setGuessworkWords([]);
                                                         setGuessworkIndex(0);
@@ -11327,7 +11497,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         setGuessworkDifficulty('');
                                                         setGuessworkAttempts(0);
                                                         setGuessworkAIResult(null);
-                                                        setShowExercisesModal(true);
+                                                        if (!todayRunRef.current) setShowExercisesModal(true);
                                                     }
                                                 }}
                                                 className="px-6 bg-slate-700 hover:bg-slate-600 text-white py-4 rounded-2xl font-black uppercase text-sm"
@@ -11445,7 +11615,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         setGuessworkAttempts(0);
                                                         setGuessworkAIResult(null);
                                                     } else {
-                                                        alert('🎉 Exercise completed!');
+                                                        if (!todayRunRef.current) alert('🎉 Exercise completed!');
                                                         setShowGuesswork(false);
                                                         setGuessworkWords([]);
                                                         setGuessworkIndex(0);
@@ -11454,7 +11624,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         setGuessworkDifficulty('');
                                                         setGuessworkAttempts(0);
                                                         setGuessworkAIResult(null);
-                                                        setShowExercisesModal(true);
+                                                        if (!todayRunRef.current) setShowExercisesModal(true);
                                                     }
                                                 }}
                                                 className="w-full bg-orange-600 hover:bg-orange-500 text-white py-4 rounded-2xl font-black uppercase text-sm"
@@ -11544,7 +11714,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.31: TRANSLATION EXERCISE MODAL */}
                     {showTranslation && translationWords.length > 0 && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto`}>
                             <div className="w-full max-w-4xl my-2 sm:my-8">
                                 {/* Header */}
                                 <ExerciseHeader
@@ -11736,7 +11906,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         // Generate translation for next word
                                                         await generateSpanishTranslation(translationWords[nextIndex].context);
                                                     } else {
-                                                        alert('🎉 Exercise completed!');
+                                                        if (!todayRunRef.current) alert('🎉 Exercise completed!');
                                                         setShowTranslation(false);
                                                         setTranslationWords([]);
                                                         setTranslationIndex(0);
@@ -11746,7 +11916,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         setTranslationDifficulty('');
                                                         setTranslationAttempts(0);
                                                         setTranslationAIResult(null);
-                                                        setShowExercisesModal(true);
+                                                        if (!todayRunRef.current) setShowExercisesModal(true);
                                                     }
                                                 }}
                                                 className="px-6 bg-slate-700 hover:bg-slate-600 text-white py-4 rounded-2xl font-black uppercase text-sm"
@@ -11944,7 +12114,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         // Generate translation for next word
                                                         await generateSpanishTranslation(translationWords[nextIndex].context);
                                                     } else {
-                                                        alert('🎉 Exercise completed!');
+                                                        if (!todayRunRef.current) alert('🎉 Exercise completed!');
                                                         setShowTranslation(false);
                                                         setTranslationWords([]);
                                                         setTranslationIndex(0);
@@ -11954,7 +12124,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         setTranslationDifficulty('');
                                                         setTranslationAttempts(0);
                                                         setTranslationAIResult(null);
-                                                        setShowExercisesModal(true);
+                                                        if (!todayRunRef.current) setShowExercisesModal(true);
                                                     }
                                                 }}
                                                 className="w-full bg-pink-600 hover:bg-pink-500 text-white py-4 rounded-2xl font-black uppercase text-sm"
@@ -11978,7 +12148,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V14.0: WRITING EXERCISE */}
                     {showWriting && writingWords.length > 0 && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto" onClick={() => writingPopup && setWritingPopup(null)}>
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto`} onClick={() => writingPopup && setWritingPopup(null)}>
                             <div className="w-full max-w-4xl my-2 sm:my-8">
                                 {/* Header — always visible */}
                                 <div className="flex justify-between items-center mb-6">
@@ -12433,7 +12603,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.44: EXERCISE DRILL-DOWN MODAL - Practice Difficult Words */}
                     {showExerciseDrillDown && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto`}>
                             <div className="glass-card p-10 rounded-[2.5rem] w-full max-w-5xl border-indigo-500/30 max-h-[85vh] flex flex-col">
                                 <div className="flex justify-between items-center mb-6">
                                     <div>
@@ -12618,7 +12788,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.47: Reset Confirmation Modal */}
                     {showResetConfirm && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md`}>
                             <div className="glass-card p-8 rounded-3xl w-full max-w-2xl border-red-500/30">
                                 <div className="text-center">
                                     <div className="text-6xl mb-4">
@@ -12707,7 +12877,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V11.57: Dictionary Modal - Increased z-index to appear above all other modals */}
                     {showVoiceModal && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md`}>
                             <div className="glass-card p-5 sm:p-8 rounded-3xl sm:rounded-[2.5rem] w-full max-w-lg flex flex-col gap-5" style={{maxHeight: '90vh'}}>
                                 <div className="flex justify-between items-center">
                                     <h2 className="text-2xl font-black main-gradient uppercase italic">🎙️ Voice Mode</h2>
@@ -12785,7 +12955,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     {/* 🆕 V15.05: Gemini Live conversation + evaluation */}
                     {showLiveModal && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md`}>
                             <div className="glass-card p-4 sm:p-8 rounded-3xl sm:rounded-[2.5rem] w-full max-w-2xl flex flex-col gap-3 sm:gap-5 overflow-hidden" style={{maxHeight: '96dvh'}}>
                                 <div className="flex justify-between items-center">
                                     <div>
@@ -13161,7 +13331,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             </Row>
                                             <div className={`p-3 rounded-xl border text-xs ${r.check.ok ? 'border-green-500/40 bg-green-900/20 text-green-200' : 'border-orange-500/40 bg-orange-900/20 text-orange-200'}`}>
                                                 {r.check.ok ? `✓ This proposal passed the independent check${(r.check.removed || []).length ? ' (after removing the synonyms marked in red)' : ''}.` : <>⚠ The check still sees a problem — see the notes in orange under each field.{otherIssues.map((i, k) => <div key={k} className="mt-1">• {i.problem}</div>)}</>}
-                                                {flagged.length > 0 && <div className="mt-1 text-slate-300">Flagged ⚠ in: {[...new Set(flagged.map(i => i.field))].join(', ')} (reason under that field). Fields that were fine keep your text.</div>}
+                                                {flagged.some(i => i.field === 'you') && <div className="mt-1 text-orange-200">🚩 You flagged this word during practice. Accept (or close) clears the flag.</div>}
+                                                {flagged.filter(i => i.field !== 'you').length > 0 && <div className="mt-1 text-slate-300">Flagged ⚠ in: {[...new Set(flagged.filter(i => i.field !== 'you').map(i => i.field))].join(', ')} (reason under that field). Fields that were fine keep your text.</div>}
                                                 {r.senseConfidence === 'low' && <div className="mt-1">The meaning was chosen with low confidence — please confirm it.</div>}
                                             </div>
                                             <div className="grid grid-cols-2 gap-2">
@@ -13176,6 +13347,147 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                         </div>
                     )}
 
+                    {/* 🆕 V17.0: guided session — fixed bar + the screen between exercises */}
+                    <style>{`
+                        @keyframes ebPop { from { opacity: 0; transform: scale(.92) translateY(6px); } to { opacity: 1; transform: none; } }
+                        @keyframes ebSlideIn { from { opacity: 0; transform: translateX(40px); } to { opacity: 1; transform: none; } }
+                        @keyframes ebCheck { 0% { transform: scale(0) rotate(-30deg); opacity: 0; } 60% { transform: scale(1.25) rotate(6deg); opacity: 1; } 100% { transform: scale(1); } }
+                        @keyframes ebFlame { 0%,100% { transform: scale(1) rotate(-3deg); } 50% { transform: scale(1.18) rotate(3deg); } }
+                        @keyframes ebBeat { 0%,100% { box-shadow: 0 0 0 0 rgba(45,212,191,.6); } 50% { box-shadow: 0 0 0 6px rgba(45,212,191,0); } }
+                        @keyframes ebFade { from { opacity: 0; } to { opacity: 1; } }
+                        @media (prefers-reduced-motion: reduce) { .eb-anim { animation: ebFade .2s ease-out !important; } }
+                    `}</style>
+                    {sessionOn && today && (() => {
+                        const steps = today.plan.steps;
+                        const cur = todayStepRef.current;
+                        const mins = Math.floor(sessionElapsedMs() / 60000);
+                        const w = currentSessionWord();
+                        void sessionTick;
+                        return (
+                            <div className="fixed top-0 inset-x-0 px-2 sm:px-4 py-2 border-b border-white/10 backdrop-blur flex items-center gap-2 sm:gap-4" style={{ animation: 'ebFade .3s', zIndex: 150, background: 'rgba(2,6,23,.95)' }}>
+                                <span className="hidden sm:inline text-xs font-black main-gradient uppercase italic">Today</span>
+                                <div className="flex items-center gap-1 sm:gap-2 flex-1 min-w-0">
+                                    {steps.map((st, i) => {
+                                        const done = today.status[i].done;
+                                        const isCur = cur && cur.key === st.key;
+                                        return (
+                                            <React.Fragment key={st.key}>
+                                                {i > 0 && <div className={`h-0.5 flex-1 max-w-8 rounded ${done || isCur ? 'bg-teal-400' : 'bg-slate-700'}`} />}
+                                                <div title={`${i + 1}. ${st.title}`} className={`flex items-center gap-1 px-2 py-1 rounded-full text-xs font-bold whitespace-nowrap transition-all ${done ? 'bg-green-600/30 text-green-300' : isCur ? 'bg-teal-600/30 text-white ring-1 ring-teal-400' : 'bg-slate-800 text-slate-400'}`}
+                                                    style={isCur && !done ? { animation: 'ebBeat 2s infinite' } : undefined}>
+                                                    <span>{done ? '✓' : st.icon}</span><span className="hidden md:inline">{st.title}</span>
+                                                </div>
+                                            </React.Fragment>
+                                        );
+                                    })}
+                                </div>
+                                <span className={`text-xs font-bold whitespace-nowrap ${mins >= today.plan.minutes ? 'text-orange-300' : 'text-slate-300'}`} title="Time in today's session / your daily time">⏱ {mins}/{today.plan.minutes}′</span>
+                                {w && <button onClick={() => { setEditingWord(w); setOriginalEditData({ ...w }); setShowAddModal(true); }} title="Edit this word — you come back to the same point" className="text-sm px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700">✏️</button>}
+                                {w && verifyReady && <button onClick={() => flagWord(w)} title="Something doesn't look right? Flag it and review it after the session" className={`text-sm px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 transition-transform ${flagPulse ? 'scale-125 bg-orange-600/40' : ''}`}>{flagPulse ? '🚩✓' : '🚩'}</button>}
+                                <button onClick={() => { const v = !sessionSound; setSessionSound(v); localStorage.setItem('session_sound', v ? 'on' : 'off'); }} title={sessionSound ? 'Session sounds on' : 'Session sounds off'} className="text-sm px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700">{sessionSound ? '🔔' : '🔕'}</button>
+                                <button onClick={pauseSession} title="Pause the session — Today will let you resume where you left off" className="text-xs font-black px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white whitespace-nowrap">⏸ Pause</button>
+                            </div>
+                        );
+                    })()}
+                    {sessionView && (
+                        <div className="fixed inset-0 flex items-center justify-center p-3 sm:p-6 overflow-y-auto" style={{ animation: 'ebFade .25s', zIndex: 160, background: 'radial-gradient(circle at 50% 30%, #0f2a2e 0%, #020617 70%)' }}>
+                            {sessionView.type === 'loading' && (
+                                <div className="text-center text-slate-300 eb-anim" style={{ animation: 'ebPop .3s ease-out' }}>
+                                    <div className="text-5xl mb-3 animate-bounce">{sessionView.icon || '⏳'}</div>
+                                    <div className="font-black text-white text-lg">{sessionView.title}</div>
+                                </div>
+                            )}
+                            {(sessionView.type === 'complete' || sessionView.type === 'incomplete') && (() => {
+                                const v = sessionView, ok = v.type === 'complete';
+                                const nextStep = ok ? v.next : (v.nextIdx >= 0 ? v.t.plan.steps[v.nextIdx] : null);
+                                const help = { recognise: 'Flashcards: do you know what it means?', recall: 'Writing chat: work the word out from clues.', produce: 'Translation: use it in a full sentence.', use: 'A short voice conversation with today\'s words.' };
+                                const est = st => Math.max(1, Math.round(st.ids.length * ({ recognise: 0.3, recall: 1.5, produce: 2 }[st.key] || 0) + (st.key === 'use' ? 5 : 0)));
+                                return (
+                                    <div className="w-full max-w-md space-y-5 text-center">
+                                        <div className="eb-anim text-7xl" style={{ animation: 'ebCheck .6s ease-out' }}>{ok ? '✅' : '⏸'}</div>
+                                        <div className="eb-anim" style={{ animation: 'ebPop .4s .15s ease-out both' }}>
+                                            <div className="text-2xl font-black text-white">{ok ? `${v.ran.title} done` : `${v.ran.title} not finished`}</div>
+                                            <div className="text-sm text-slate-300 mt-1">
+                                                {ok ? <>{v.stats.words} word{v.stats.words > 1 ? 's' : ''} · {v.stats.minutes} min{v.stats.ups > 0 && <> · <span className="text-green-300 font-bold">⬆ {v.stats.ups} levelled up</span></>}</>
+                                                    : <>{v.stats.practised}/{v.ran.ids.length} words practised. You can go back to it or skip it for today.</>}
+                                            </div>
+                                        </div>
+                                        {ok && v.timeUp && (
+                                            <div className="eb-anim p-4 rounded-2xl bg-orange-900/30 border border-orange-500/40 text-orange-100" style={{ animation: 'ebPop .4s .3s ease-out both' }}>
+                                                <div className="font-black">⏱ {v.t.plan.minutes} min reached</div>
+                                                <div className="text-sm mt-1">You've done your time for today. Finish here or keep going?</div>
+                                                <div className="grid grid-cols-2 gap-2 mt-3">
+                                                    <button onClick={() => endSession(v.t)} className="py-3 rounded-xl bg-slate-700 hover:bg-slate-600 font-black text-white text-sm">Finish here</button>
+                                                    <button onClick={() => setSessionView({ ...v, timeUp: false })} className="py-3 rounded-xl bg-teal-600 hover:bg-teal-500 font-black text-white text-sm">Keep going</button>
+                                                </div>
+                                            </div>
+                                        )}
+                                        {!(ok && v.timeUp) && (
+                                            <>
+                                                {ok && nextStep && (
+                                                    <div className="eb-anim p-4 rounded-2xl bg-slate-800/70 border border-teal-500/40 text-left flex items-center gap-4" style={{ animation: 'ebSlideIn .45s .3s ease-out both' }}>
+                                                        <span className="text-4xl">{nextStep.icon}</span>
+                                                        <div>
+                                                            <div className="text-xs uppercase font-black text-teal-300 tracking-widest">Next</div>
+                                                            <div className="font-black text-white">{nextStep.title} · {nextStep.ids.length} word{nextStep.ids.length > 1 ? 's' : ''} · ~{est(nextStep)} min</div>
+                                                            <div className="text-sm text-slate-300">{help[nextStep.key]}</div>
+                                                        </div>
+                                                    </div>
+                                                )}
+                                                <div className="eb-anim space-y-2" style={{ animation: 'ebPop .4s .45s ease-out both' }}>
+                                                    {ok ? (nextStep && nextStep.exercise === 'talk-voice' ? (
+                                                        <>
+                                                            <button autoFocus onClick={() => sessionContinue(nextStep)} className="w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-lg transition-transform hover:scale-[1.02]">🎙️ Start talking</button>
+                                                            <button onClick={() => sessionContinue(nextStep, { write: true })} className="w-full py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-sm">⌨️ Can't talk now — write instead</button>
+                                                        </>
+                                                    ) : (
+                                                        <button autoFocus onClick={() => sessionContinue(nextStep)} className="w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-lg transition-transform hover:scale-[1.02]">Continue ▶</button>
+                                                    )) : (
+                                                        <>
+                                                            <button autoFocus onClick={() => sessionContinue(v.ran)} className="w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase">↩ Back to {v.ran.title}</button>
+                                                            <button onClick={() => skipSessionStep(v.t, v.ran.key)} className="w-full py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-sm">Skip this step for today →</button>
+                                                        </>
+                                                    )}
+                                                    <button onClick={() => { closeSessionScreen(); loadToday(); setShowToday(true); }} className="text-sm font-bold text-slate-400 hover:text-white">⏸ Pause session</button>
+                                                </div>
+                                            </>
+                                        )}
+                                    </div>
+                                );
+                            })()}
+                            {sessionView.type === 'end' && (() => {
+                                const v = sessionView;
+                                const tidy = (v.t.toReview || []);
+                                return (
+                                    <div className="w-full max-w-md space-y-5 text-center">
+                                        <div className="eb-anim text-7xl" style={{ animation: 'ebCheck .7s ease-out' }}>🎉</div>
+                                        <div className="eb-anim" style={{ animation: 'ebPop .4s .2s ease-out both' }}>
+                                            <div className="text-3xl font-black main-gradient uppercase italic">Session done!</div>
+                                            <div className="text-slate-300 mt-1">Great work for today.</div>
+                                        </div>
+                                        <div className="eb-anim grid grid-cols-3 gap-2" style={{ animation: 'ebPop .4s .35s ease-out both' }}>
+                                            {[['⏱', `${v.minutes}′`, 'minutes'], ['🧠', v.words, 'words'], ['⬆', v.ups, 'levelled up']].map(([ic, n, l]) => (
+                                                <div key={l} className="p-3 rounded-2xl bg-slate-800/70 border border-white/10">
+                                                    <div className="text-2xl font-black text-white">{ic} {n}</div>
+                                                    <div className="text-xs uppercase font-black text-slate-300">{l}</div>
+                                                </div>
+                                            ))}
+                                        </div>
+                                        <div className="eb-anim p-4 rounded-2xl bg-orange-900/20 border border-orange-500/30" style={{ animation: 'ebPop .4s .5s ease-out both' }}>
+                                            <span className="inline-block text-4xl" style={{ animation: 'ebFlame 1.2s ease-in-out infinite' }}>🔥</span>
+                                            <div className="font-black text-white text-xl">{v.t.streak} day{v.t.streak === 1 ? '' : 's'} in a row</div>
+                                        </div>
+                                        <div className="eb-anim space-y-2" style={{ animation: 'ebPop .4s .65s ease-out both' }}>
+                                            {tidy.length > 0 && <button autoFocus onClick={() => startTidyUp(tidy)} className="w-full py-4 rounded-2xl bg-orange-600 hover:bg-orange-500 text-white font-black">🧹 Tidy up {tidy.length} word{tidy.length > 1 ? 's' : ''} (~{Math.max(1, Math.round(tidy.length / 2))} min)</button>}
+                                            <button autoFocus={!tidy.length} onClick={() => { closeSessionScreen(); loadToday(); }} className={`w-full py-3 rounded-2xl font-black ${tidy.length ? 'bg-slate-800 hover:bg-slate-700 text-slate-200' : 'bg-teal-600 hover:bg-teal-500 text-white'}`}>{tidy.length ? 'Later — done for today' : 'Done for today'}</button>
+                                            {tidy.length > 0 && <div className="text-xs text-slate-400">They stay in Today and in the "⚠ To review" filter until you check them.</div>}
+                                        </div>
+                                    </div>
+                                );
+                            })()}
+                        </div>
+                    )}
+
                     {/* 🆕 V16.3: Today — guided session */}
                     {showToday && (
                         <div className="fixed inset-0 bg-black/90 z-[110] flex items-center justify-center p-2 sm:p-4" onClick={() => { todayRunRef.current = false; clearTimeout(todayAutoRef.current); setShowToday(false); }}>
@@ -13184,10 +13496,10 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     <h2 className="text-xl sm:text-2xl font-black main-gradient uppercase italic">📅 Today</h2>
                                     <div className="flex items-center gap-3">
                                         <button type="button" onClick={() => setShowLearningInfo(true)} className="text-xs font-bold text-teal-300 hover:text-white">ℹ️ How it works</button>
-                                        <button onClick={() => { todayRunRef.current = false; clearTimeout(todayAutoRef.current); setShowToday(false); }} className="text-slate-400 hover:text-white text-3xl">&times;</button>
+                                        <button onClick={() => { todayRunRef.current = false; clearTimeout(todayAutoRef.current); setShowToday(false); }} className="text-slate-300 hover:text-white text-3xl">&times;</button>
                                     </div>
                                 </div>
-                                {!today ? <div className="text-center py-8 text-slate-400 animate-pulse">Preparing your session…</div> : (() => {
+                                {!today ? <div className="text-center py-8 text-slate-300 animate-pulse">Preparing your session…</div> : (() => {
                                     const steps = today.plan.steps;
                                     const next = steps.findIndex((st, i) => !today.status[i].done);
                                     const allDone = next === -1;
@@ -13203,23 +13515,12 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 {[['🔥', today.streak, 'streak'], ['📈', today.week, 'this week'], ['🧠', today.total, 'in memory'], ['🏆', today.automatic, 'automatic']].map(([icon, n, label]) => (
                                                     <div key={label} className="text-center bg-slate-800/60 border border-white/5 rounded-xl py-2">
                                                         <div className="text-lg sm:text-2xl font-black text-white">{icon} {n}</div>
-                                                        <div className="text-[9px] sm:text-[10px] uppercase font-black text-slate-500 tracking-wider">{label}</div>
+                                                        <div className="text-[11px] sm:text-xs uppercase font-black text-slate-300 tracking-wider">{label}</div>
                                                     </div>
                                                 ))}
                                             </div>
 
-                                            {today.toReview && today.toReview.length > 0 && (
-                                                <div className="p-3 rounded-xl bg-orange-900/20 border border-orange-500/40 text-orange-200 text-sm">
-                                                    <div className="font-black mb-1">⚠ {today.toReview.length} word{today.toReview.length > 1 ? 's' : ''} to check before practising</div>
-                                                    <div className="text-[11px] text-orange-200/80 mb-2">The background check found a problem in the data you have saved now (shown next to each word). Tap a word: ✨ shows why, and proposes a corrected version. Nothing changes until you accept.</div>
-                                                    <div className="flex flex-wrap gap-1.5">
-                                                        {today.toReview.map(w => (
-                                                            <button key={w.id} title={(!w.synonyms || !w.context || !w.family) ? 'Missing data' : (() => { try { return JSON.parse(w.verify_notes || '[]').map(i => `${i.field}: ${i.problem}`).join('\n'); } catch (e) { return ''; } })()} onClick={() => { setShowToday(false); reviewFromTodayRef.current = true; openWordWithVerify(w); }} className="text-[11px] px-2 py-1 rounded-full bg-orange-500/20 border border-orange-400/40 hover:bg-orange-500/40">✨ {w.vocabulary} <span className="opacity-70">· {(!w.synonyms || !w.context || !w.family) ? 'missing data' : [...new Set((() => { try { return JSON.parse(w.verify_notes || '[]').map(i => i.field); } catch (e) { return []; } })())].join(', ') || 'check'}</span></button>
-                                                        ))}
-                                                    </div>
-                                                </div>
-                                            )}
-                                            <div className="text-xs text-slate-400">
+                                            <div className="text-xs text-slate-300">
                                                 Today's session · about <b className="text-white">{today.plan.estimated} min</b> of your {today.plan.minutes}
                                                 {(today.plan.left.prod + today.plan.left.rec) > 0 && <> · {today.plan.left.prod + today.plan.left.rec} more words wait for tomorrow</>}
                                             </div>
@@ -13236,15 +13537,15 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                                 <div className="flex items-center gap-3">
                                                                     <span className="text-xl">{stt.done ? '✅' : st.icon}</span>
                                                                     <div className="flex-1 min-w-0">
-                                                                        <div className="font-black text-white text-sm">{i + 1}. {st.title} <span className="font-bold text-slate-400">· {st.ids.length} word{st.ids.length > 1 ? 's' : ''}{st.newIds && st.newIds.length ? ` (${st.newIds.length} new)` : ''}</span></div>
-                                                                        <div className="text-[11px] text-slate-400">{help[st.key]}</div>
+                                                                        <div className="font-black text-white text-sm">{i + 1}. {st.title} <span className="font-bold text-slate-300">· {st.ids.length} word{st.ids.length > 1 ? 's' : ''}{st.newIds && st.newIds.length ? ` (${st.newIds.length} new)` : ''}</span></div>
+                                                                        <div className="text-xs text-slate-300">{help[st.key]}</div>
                                                                     </div>
-                                                                    {!stt.done && st.exercise !== 'talk-voice' && <span className="text-[10px] text-slate-500 whitespace-nowrap">{stt.practised}/{stt.total}</span>}
-                                                                    {!stt.done && !isNext && <button onClick={() => startTodayStep(st)} className="text-[11px] font-black text-teal-300 hover:text-white whitespace-nowrap">Start</button>}
+                                                                    {!stt.done && st.exercise !== 'talk-voice' && <span className="text-xs text-slate-300 whitespace-nowrap">{stt.practised}/{stt.total}</span>}
+                                                                    {!stt.done && !isNext && <button onClick={() => startTodayStep(st)} className="text-xs font-black text-teal-300 hover:text-white whitespace-nowrap">Start</button>}
                                                                 </div>
                                                                 <div className="flex flex-wrap gap-1 mt-2">
-                                                                    {st.ids.slice(0, 12).map(id => <span key={id} className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-900/60 text-slate-300">{today.names[id]}</span>)}
-                                                                    {st.ids.length > 12 && <span className="text-[10px] text-slate-500">+{st.ids.length - 12}</span>}
+                                                                    {st.ids.slice(0, 12).map(id => <span key={id} className="text-xs px-1.5 py-0.5 rounded-full bg-slate-900/60 text-slate-300">{today.names[id]}</span>)}
+                                                                    {st.ids.length > 12 && <span className="text-xs text-slate-300">+{st.ids.length - 12}</span>}
                                                                 </div>
                                                             </div>
                                                         );
@@ -13255,6 +13556,13 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             {todayRunRef.current && !allDone && next > 0 && today.status[next - 1] && today.status[next - 1].done && (
                                                 <div className="p-3 rounded-xl bg-green-900/20 border border-green-500/30 text-green-200 text-sm text-center font-bold">✓ {steps[next - 1].title} done — next up: {steps[next].title}</div>
                                             )}
+                                            {today.toReview && today.toReview.length > 0 && (
+                                                <button onClick={() => startTidyUp(today.toReview)} title={today.toReview.map(w => w.vocabulary).join(', ')}
+                                                    className="w-full flex items-center justify-between gap-2 p-3 rounded-xl bg-slate-800/60 border border-orange-400/30 hover:border-orange-400/70 text-sm text-orange-200 transition-colors">
+                                                    <span>🧹 <b>{today.toReview.length}</b> word{today.toReview.length > 1 ? 's' : ''} to tidy up <span className="text-slate-300">· data the check flagged, or you 🚩 · ~{Math.max(1, Math.round(today.toReview.length / 2))} min</span></span>
+                                                    <span className="font-black">Review ▶</span>
+                                                </button>
+                                            )}
                                             {steps.length > 0 && (allDone ? (
                                                 <div className="p-4 rounded-xl bg-green-900/30 border border-green-500/40 text-green-200 text-center font-black">🎉 Today's session is done. See you tomorrow!</div>
                                             ) : (
@@ -13262,27 +13570,48 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     ▶ {next === 0 && today.status.every(x => !x.done) ? "Start today's session" : `Continue: ${steps[next].title}`}
                                                 </button>
                                             ))}
-                                            <p className="text-[11px] text-slate-500 text-center">When you close each exercise you come back here automatically; finished steps get their ✓. Every exercise you do freely also counts towards your memory.</p>
+                                            <p className="text-xs text-slate-300 text-center">The session guides you step by step: when an exercise is finished, tap Continue for the next one. ⏸ pauses it, and you resume here. Free practice also counts towards your memory.</p>
 
-                                            <div>
-                                                <div className="text-[10px] uppercase font-black text-slate-500 tracking-widest mb-2">Coming up · words due each day</div>
-                                                <div className="flex items-end gap-1.5 h-20">
-                                                    {today.forecast.map((n, i) => {
-                                                        const max = Math.max(1, ...today.forecast);
-                                                        const day = new Date(Date.now() + i * 86400000).toLocaleDateString('en-GB', { weekday: 'short' });
-                                                        return (
-                                                            <div key={i} className="flex-1 flex flex-col items-center justify-end gap-1 h-full">
-                                                                <span className="text-[10px] text-slate-400">{n}</span>
-                                                                <div className="w-full rounded-t bg-teal-500/60" style={{ height: `${Math.max(4, (n / max) * 100)}%` }} />
-                                                                <span className="text-[10px] text-slate-500">{i === 0 ? 'Today' : day}</span>
-                                                            </div>
-                                                        );
-                                                    })}
+                                            {(() => {
+                                                // 🆕 V17.0: what doesn't fit in a day is carried to the next one
+                                                const reviewIds = new Set(steps.flatMap(st => st.ids.filter(id => !(st.newIds || []).includes(id))));
+                                                const cap = Math.max(1, reviewIds.size);
+                                                let carry = 0;
+                                                const bars = today.forecast.map(n => { const total = n + carry; const c = carry; carry = Math.max(0, total - cap); return { due: n, carried: c, total }; });
+                                                const max = Math.max(1, ...bars.map(b => b.total));
+                                                const growing = carry > (bars[0].total - cap);
+                                                return (
+                                                <div>
+                                                    <div className="text-xs uppercase font-black text-slate-300 tracking-widest mb-2">Coming up · reviews waiting each day</div>
+                                                    <div className="flex items-end gap-1.5 h-24">
+                                                        {bars.map((b, i) => {
+                                                            const day = new Date(Date.now() + i * 86400000).toLocaleDateString('en-GB', { weekday: 'short' });
+                                                            return (
+                                                                <div key={i} className="flex-1 flex flex-col items-center justify-end gap-1 h-full" title={`${b.due} due that day${b.carried ? ` + ${b.carried} carried over` : ''}`}>
+                                                                    <span className="text-xs font-bold text-slate-200">{b.total}</span>
+                                                                    <div className="w-full flex flex-col justify-end rounded-t overflow-hidden" style={{ height: `${Math.max(4, (b.total / max) * 100)}%` }}>
+                                                                        {b.carried > 0 && <div className="w-full bg-orange-400/70" style={{ height: `${(b.carried / b.total) * 100}%` }} />}
+                                                                        <div className="w-full bg-teal-500/70 flex-1" />
+                                                                    </div>
+                                                                    <span className="text-xs text-slate-300">{i === 0 ? 'Today' : day}</span>
+                                                                </div>
+                                                            );
+                                                        })}
+                                                    </div>
+                                                    <div className="flex gap-3 mt-2 text-xs text-slate-300">
+                                                        <span><span className="inline-block w-2.5 h-2.5 rounded-sm bg-teal-500/70 mr-1" />due that day</span>
+                                                        <span><span className="inline-block w-2.5 h-2.5 rounded-sm bg-orange-400/70 mr-1" />carried over</span>
+                                                    </div>
+                                                    <p className="text-xs text-slate-300 mt-2">Each word comes back when its memory is about to fade. About <b className="text-white">{cap}</b> reviews fit in your {today.plan.minutes} min.{' '}
+                                                        {carry === 0 ? <span className="text-green-300">At this pace you are up to date within the week.</span>
+                                                            : growing ? <span className="text-orange-300">At this pace the backlog grows ({carry} by next week) — more minutes or fewer new words per day in Settings would help.</span>
+                                                            : <span className="text-orange-300">The backlog shrinks, but {carry} still wait by next week.</span>}
+                                                    </p>
                                                 </div>
-                                                <p className="text-[10px] text-slate-500 mt-1">Today includes anything overdue. Your daily session takes what fits in your time; the rest moves to the next days.</p>
-                                            </div>
+                                                );
+                                            })()}
                                             <div className="flex justify-end">
-                                                <button onClick={() => loadToday({ rebuild: true })} className="text-[11px] font-bold text-slate-500 hover:text-white">↻ Rebuild today's plan</button>
+                                                <button onClick={() => loadToday({ rebuild: true })} className="text-xs font-bold text-slate-300 hover:text-white">↻ Rebuild today's plan</button>
                                             </div>
                                         </>
                                     );
@@ -13337,7 +13666,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     )}
 
                     {showTalkToMeModal && (
-                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-center justify-center p-2 sm:p-4 backdrop-blur-md">
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md`}>
                             <div className="glass-card p-10 rounded-[2.5rem] w-full max-w-lg">
                                 <div className="flex justify-between items-center mb-8">
                                     <h2 className="text-2xl font-black main-gradient uppercase italic">💬 Talk to me</h2>
