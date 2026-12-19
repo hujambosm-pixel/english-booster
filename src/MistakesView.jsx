@@ -1,8 +1,8 @@
 // 🆕 V17.07: 🩹 My mistakes view — the learner's own recurring errors (❌) and unnatural English (💡)
 import React, { useState, useEffect } from 'react';
-import { MISTAKES_SQL, CATEGORIES, EXERCISE_LABEL } from './mistakes.js';
+import { MISTAKES_SQL, CATEGORIES, EXERCISE_LABEL, CONTEXT_SQL } from './mistakes.js';
 
-export default function MistakesView({ supabase, state, onPractise }) {
+export default function MistakesView({ supabase, state, onPractise, contextReady }) {
     const [rows, setRows] = useState([]);
     const [kind, setKind] = useState('all');
     const [cat, setCat] = useState('all');
@@ -52,6 +52,13 @@ export default function MistakesView({ supabase, state, onPractise }) {
                     <option value="count">Most repeated</option><option value="recent">Most recent</option>
                 </select>
             </div>
+            {contextReady === false && (
+                <div className="mb-3 p-3 rounded-xl bg-orange-900/20 border border-orange-500/30 text-xs text-orange-100 space-y-2">
+                    <div><b>One more SQL line</b> so each mistake keeps the exercise it came from (the Spanish sentence, the question…), and 🩹 Fix it can check it properly. It only adds a column.</div>
+                    <div className="flex gap-2 items-center"><code className="flex-1 p-2 rounded bg-slate-900 text-slate-200">{CONTEXT_SQL}</code>
+                        <button onClick={() => navigator.clipboard && navigator.clipboard.writeText(CONTEXT_SQL)} className="px-3 py-2 rounded-lg bg-teal-700 text-white font-bold">📋 Copy</button></div>
+                </div>
+            )}
             <p className="text-xs text-slate-400 mb-3">Saved from your vocabulary exercises (My Sentence, Writing, Translation, Talk). Cambridge practice is kept apart. Practise them with ▶ Fix it: they come back until you get them right three times on different days.</p>
             <div className="divide-y divide-white/5 rounded-xl border border-white/10">
                 {rows.map(r => (
@@ -66,6 +73,7 @@ export default function MistakesView({ supabase, state, onPractise }) {
                         {open === r.id && (
                             <div className="mt-2 p-3 rounded-xl bg-slate-900/70 space-y-1 text-xs text-slate-300">
                                 {r.explanation && <div>💡 {r.explanation}</div>}
+                                {r.context && <div>🧩 Exercise: <i>«{r.context}»</i></div>}
                                 {r.sentence && <div>✍️ <i>“{r.sentence}”</i></div>}
                                 <div className="text-slate-400">{EXERCISE_LABEL[r.exercise] || r.exercise} · last {new Date(r.last_seen).toLocaleDateString('en-GB')}</div>
                             </div>

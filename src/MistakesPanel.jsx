@@ -1,14 +1,16 @@
 // 🆕 V17.07: "🩹 For My mistakes" — shown under the correction of a vocabulary exercise. The learner decides what is kept.
 import React, { useState, useEffect } from 'react';
-import { extractPrompt, filterItems, saveMistakes, knownCounts, patternKey } from './mistakes.js';
+import { extractPrompt, filterItems, saveMistakes, knownCounts, patternKey, undoSave } from './mistakes.js';
 
-export default function MistakesPanel({ supabase, aiAsk, text, context, exercise, target, wordId, state, autoSave }) {
+export default function MistakesPanel({ supabase, aiAsk, text, context, exercise, target, wordId, state, autoSave, withContext }) {
     const [phase, setPhase] = useState('loading'); // loading | ready | saved | none | error
     const [items, setItems] = useState([]);
     const [slips, setSlips] = useState([]);
     const [showSlips, setShowSlips] = useState(false);
     const [known, setKnown] = useState({});
     const [savedMsg, setSavedMsg] = useState('');
+    const [autoUndo, setAutoUndo] = useState(null);   // V17.11
+    const [expanded, setExpanded] = useState(!autoSave);
 
     useEffect(() => {
         if (state !== 'ready' || !String(text || '').trim()) return;
@@ -25,8 +27,9 @@ export default function MistakesPanel({ supabase, aiAsk, text, context, exercise
                 if (autoSave) {
                     const auto = list.filter(i => i.checked && i.kind === 'error');
                     if (auto.length) {
-                        const r = await saveMistakes(supabase, auto, { sentence: text, exercise, wordId });
-                        setSavedMsg(`Saved automatically: ${r.added} new${r.repeated ? `, ${r.repeated} repeated` : ''}.`);
+                        const r = await saveMistakes(supabase, auto, { sentence: text, exercise, context, withContext });
+                        setAutoUndo(r.undo);
+                        setSavedMsg(`🩹 Saved automatically: ${auto.map(a => a.pattern).join(' · ')}${r.repeated ? ` (${r.repeated} repeated)` : ''}`);
                         list = list.map(i => auto.includes(i) ? { ...i, saved: true } : i);
                     }
                 }
@@ -45,7 +48,7 @@ export default function MistakesPanel({ supabase, aiAsk, text, context, exercise
     const pending = [...items, ...slips].filter(i => i.checked && !i.saved);
     async function save() {
         try {
-            const r = await saveMistakes(supabase, pending, { sentence: text, exercise, wordId });
+            const r = await saveMistakes(supabase, pending, { sentence: text, exercise, context, withContext });
             setItems(prev => prev.map(i => i.checked ? { ...i, saved: true } : i));
             setSlips(prev => prev.map(i => i.checked ? { ...i, saved: true } : i));
             setSavedMsg(`✅ Saved: ${r.added} new${r.repeated ? `, ${r.repeated} already in your list (counted again)` : ''}.`);
@@ -68,6 +71,19 @@ export default function MistakesPanel({ supabase, aiAsk, text, context, exercise
             </label>
         );
     };
+
+    // V17.11: automatic mode stays out of the way — one line, with Undo and the rest on demand
+    if (autoSave && !expanded && phase !== 'loading') {
+        const rest = items.filter(i => !i.saved).length + slips.length;
+        if (!savedMsg && !rest) return null;
+        return (
+            <div className="mt-3 px-3 py-2 rounded-xl bg-slate-900/70 border border-orange-400/20 text-xs text-slate-300 flex flex-wrap items-center gap-2 text-left">
+                <span className="flex-1">{savedMsg || '🩹 Nothing saved automatically.'}</span>
+                {autoUndo && autoUndo.length > 0 && <button onClick={async () => { await undoSave(supabase, autoUndo); setAutoUndo(null); setSavedMsg('↩ Undone — nothing saved.'); setItems(prev => prev.map(i => ({ ...i, saved: false, checked: false }))); }} className="font-bold text-orange-300 hover:text-white">↩ Undo</button>}
+                {rest > 0 && <button onClick={() => setExpanded(true)} className="font-bold text-slate-200 hover:text-white">{rest} more to review ▸</button>}
+            </div>
+        );
+    }
 
     return (
         <div className="mt-4 p-4 rounded-2xl bg-slate-900/70 border border-orange-400/30 text-left">

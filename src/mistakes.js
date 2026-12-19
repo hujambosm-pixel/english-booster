@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS mistakes (
   correct text,                            -- how it should be
   explanation text,
   sentence text,                           -- the sentence where it happened
+  context text,                            -- the exercise prompt it answered (Spanish sentence, question…)
   exercise text,                           -- my_sentence, writing, translation, talk
   word_id text,                            -- the vocabulary word being practised, if any (uuid)
   count integer NOT NULL DEFAULT 1,        -- times it has happened
@@ -21,10 +22,14 @@ CREATE TABLE IF NOT EXISTS mistakes (
   created_at timestamptz NOT NULL DEFAULT now(),
   deleted_at timestamptz
 );
+ALTER TABLE mistakes ADD COLUMN IF NOT EXISTS context text;
 CREATE INDEX IF NOT EXISTS mistakes_pattern_key ON mistakes (pattern_key);
 ALTER TABLE mistakes ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "mistakes app access" ON mistakes;
 CREATE POLICY "mistakes app access" ON mistakes FOR ALL USING (true) WITH CHECK (true);`;
+
+// V17.11: one line for tables created before (adds the exercise prompt to each mistake)
+export const CONTEXT_SQL = `ALTER TABLE mistakes ADD COLUMN IF NOT EXISTS context text;`;
 
 export const CATEGORIES = ['grammar', 'preposition', 'collocation', 'word form', 'word choice', 'spelling', 'register', 'structure'];
 export const EXERCISE_LABEL = { my_sentence: '💬 My Sentence', writing: '✍️ Writing', translation: '🌐 Translation', talk: '🗣️ Talk to me' };
@@ -105,26 +110,38 @@ export function filterItems(raw, text, target = '') {
 }
 
 /** Save the chosen items: a pattern already in the list counts once more instead of making a new row. */
-export async function saveMistakes(supabase, items, { sentence, exercise, wordId }) {
+export async function saveMistakes(supabase, items, { sentence, exercise, context, withContext }) {
     let added = 0, repeated = 0;
+    const undo = []; // V17.11: what to reverse if the learner presses Undo
+    const ctx = withContext && context ? { context: String(context).slice(0, 1000) } : {};
     for (const it of items) {
         const pk = patternKey(it.pattern);
         const { data: existing } = await supabase.from('mistakes').select('id, count, mastered_at').eq('pattern_key', pk).eq('kind', it.kind).is('deleted_at', null).limit(1);
         if (existing && existing.length) {
             const r = existing[0];
             // happening again: comes back for review now, and is no longer "mastered"
-            await supabase.from('mistakes').update({ count: (r.count || 1) + 1, last_seen: new Date().toISOString(), wrong: it.wrong, correct: it.correct, sentence, exercise, due: new Date().toISOString(), mastered_at: null, stability: null }).eq('id', r.id); // V17.08: made again → starts over
+            undo.push({ id: r.id, prev: { count: r.count || 1, mastered_at: r.mastered_at } });
+            await supabase.from('mistakes').update({ count: (r.count || 1) + 1, last_seen: new Date().toISOString(), wrong: it.wrong, correct: it.correct, sentence, exercise, ...ctx, due: new Date().toISOString(), mastered_at: null, stability: null }).eq('id', r.id); // V17.08: made again → starts over
             repeated++;
         } else {
-            const { error } = await supabase.from('mistakes').insert({
+            const { data: ins, error } = await supabase.from('mistakes').insert({
                 kind: it.kind, category: it.category, pattern: it.pattern, pattern_key: pk, wrong: it.wrong, correct: it.correct,
-                explanation: it.explanation, sentence, exercise, due: new Date().toISOString() // V17.10: no word_id (the word ids are UUIDs; the first table had a number column)
-            });
+                explanation: it.explanation, sentence, exercise, ...ctx, due: new Date().toISOString() // V17.10: no word_id (the word ids are UUIDs; the first table had a number column)
+            }).select('id').single();
             if (error) throw error;
+            if (ins) undo.push({ id: ins.id, added: true });
             added++;
         }
     }
-    return { added, repeated };
+    return { added, repeated, undo };
+}
+
+/** V17.11: reverse an automatic save. */
+export async function undoSave(supabase, undo) {
+    for (const u of undo || []) {
+        if (u.added) await supabase.from('mistakes').update({ deleted_at: new Date().toISOString() }).eq('id', u.id);
+        else await supabase.from('mistakes').update(u.prev).eq('id', u.id);
+    }
 }
 
 /** How many times each pattern is already in the list (to show "already in your list ×3"). */
@@ -156,9 +173,13 @@ Reply ONLY with JSON: {"task": "..."}`;
 }
 
 export function judgeFixPrompt(row, format, prompt, answer) {
+    const origin = format === 'own'
+        ? (row.context ? `ORIGINAL EXERCISE (${row.exercise || 'exercise'}): "${row.context}" — use it to know what the sentence had to say (e.g. tense, meaning).` : 'The original exercise was not saved: do NOT judge anything that would depend on it (tense, meaning, content).')
+        : '';
     return `You are a C1 English teacher checking ONE specific point.
 THE POINT: "${row.pattern}" — the learner used to write "${row.wrong}" instead of "${row.correct}".${row.kind === 'natural' ? ' (This is about sounding natural, not about being wrong.)' : ''}
 ${format === 'own' ? `TASK: find and fix the mistake in their old sentence: "${prompt}"` : `TASK: answer this question: "${prompt}"`}
+${origin}
 LEARNER'S ANSWER: "${answer}"
 
 Judge ONLY that point:

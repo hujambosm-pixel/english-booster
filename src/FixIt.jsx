@@ -1,6 +1,6 @@
 // 🆕 V17.08: 🩹 Fix it — practise the saved mistakes until they are mastered (spaced review)
 import React, { useState, useEffect, useRef } from 'react';
-import { fixFormat, newTaskPrompt, judgeFixPrompt, mistakeAfterResult, dueQuery, MASTERED_DAYS } from './mistakes.js';
+import { fixFormat, newTaskPrompt, judgeFixPrompt, mistakeAfterResult, dueQuery, MASTERED_DAYS, EXERCISE_LABEL } from './mistakes.js';
 import { tone, confetti } from './fx.js';
 
 const SESSION = 8;
@@ -13,7 +13,7 @@ const VERDICT = {
 const DAY = 86400000;
 const inDays = iso => { const d = Math.round((new Date(iso).getTime() - Date.now()) / DAY); return d <= 1 ? 'tomorrow' : `in ${d} days`; };
 
-export default function FixIt({ supabase, aiAsk, inSession, onClose }) {
+export default function FixIt({ supabase, aiAsk, inSession, onClose, limit = SESSION }) {
     const [rows, setRows] = useState(null);
     const [extra, setExtra] = useState(false);     // practising beyond what's due
     const [idx, setIdx] = useState(0);
@@ -36,7 +36,7 @@ export default function FixIt({ supabase, aiAsk, inSession, onClose }) {
         let q = anyway
             ? supabase.from('mistakes').select('*').is('deleted_at', null).is('mastered_at', null).order('due', { ascending: true, nullsFirst: true })
             : dueQuery(supabase).order('count', { ascending: false }).order('due', { ascending: true, nullsFirst: true });
-        const { data, error } = await q.limit(SESSION);
+        const { data, error } = await q.limit(limit);
         if (error) { setErr(error.message); setRows([]); return; }
         formatsRef.current = (data || []).map(fixFormat);
         setRows(data || []); setIdx(0); setLoadId(n => n + 1);
@@ -137,7 +137,10 @@ export default function FixIt({ supabase, aiAsk, inSession, onClose }) {
                 </div>
                 <div className="mt-3 text-lg text-white leading-snug">
                     {format === 'own'
-                        ? <>You wrote: <i>“{cur.sentence}”</i><div className="text-sm text-white/80 mt-2">Find the {cur.kind === 'natural' ? 'part that doesn\'t sound natural' : 'mistake'} and rewrite the sentence correctly.</div></>
+                        ? <>{cur.context
+                                ? <div className="text-sm text-white/85 mb-2">From {EXERCISE_LABEL[cur.exercise] || cur.exercise}{cur.exercise === 'translation' ? ' of' : ':'} <i>«{cur.context}»</i></div>
+                                : <div className="text-xs text-white/60 mb-2">{EXERCISE_LABEL[cur.exercise] || ''} · original exercise not saved (only this point is checked)</div>}
+                            You wrote: <i>“{cur.sentence}”</i><div className="text-sm text-white/80 mt-2">Find the {cur.kind === 'natural' ? 'part that doesn\'t sound natural' : 'mistake'} and rewrite the sentence correctly.</div></>
                         : loadingTask ? <span className="animate-pulse text-white/80">Preparing a new situation…</span>
                             : <>💬 {task}<div className="text-sm text-white/80 mt-2">Answer in 1–2 sentences of your own.</div></>}
                 </div>
