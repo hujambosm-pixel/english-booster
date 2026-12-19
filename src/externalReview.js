@@ -150,3 +150,44 @@ export function lastJsonArray(text, parseLoose) {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** V17.14: ids that can be looked up (a mistyped id is reported, not sent to the database). */
 export function validId(id) { const s = String(id || '').trim(); return UUID.test(s) || /^\d+$/.test(s); }
+
+// ---------------------------------------------------------------------------
+// 🆕 V17.16: second opinion asked per TERM ("is X an exact synonym here? yes/no"), so it can't be misread,
+// and the data for the two-column editor.
+
+/** words: [{ key, vocabulary, family, context, terms: [..], newContext?, newFamily? }] */
+export function termCheckPrompt(words) {
+    const body = words.map(w => `[${w.key}] "${w.vocabulary}" (${w.family || '?'}) — sense shown by: "${w.context || '—'}"
+   terms: ${w.terms.map(t => `"${t}"`).join(', ') || '—'}${w.newContext ? `\n   proposed new example: "${w.newContext}"` : ''}${w.newFamily ? `\n   proposed family: ${w.newFamily}` : ''}`).join('\n\n');
+    return `You are an expert lexicographer. For each word, judge EVERY listed term on its own: is it an EXACT synonym of the word IN THE SENSE SHOWN by the example? (It does not need to fit word-for-word in that sentence. Related, broader, narrower or other-sense words are NOT exact.)
+If a new example or family is proposed, say whether it is correct and at least as good.
+
+${body}
+
+Reply ONLY with JSON: {"words": [{"key": "the [key] as given", "terms": [{"term": "...", "exact": true|false, "why": "max 12 words"}], "context_ok": true|false|null, "context_why": "...", "family_ok": true|false|null}]}`;
+}
+
+/** Map of lowercase term → { exact, why } from one word's verdict. */
+export function termVerdicts(v) {
+    const m = new Map();
+    for (const t of (v && v.terms) || []) if (t && t.term) m.set(String(t.term).toLowerCase().trim(), { exact: t.exact === true ? true : t.exact === false ? false : null, why: String(t.why || '') });
+    return m;
+}
+
+/**
+ * Starting point of the "Final" column: current minus what BOTH sources reject, plus additions the app's AI confirms.
+ * Without a second opinion, nothing is removed and proposed additions are added.
+ */
+export function initialFinal(current, removes, adds, verdicts, haveOpinion) {
+    const rm = new Set(removes.map(r => r.toLowerCase()));
+    const out = current.filter(c => {
+        if (!rm.has(c.toLowerCase())) return true;
+        const v = verdicts.get(c.toLowerCase());
+        return !(haveOpinion && v && v.exact === false);
+    });
+    for (const a of adds) {
+        const v = verdicts.get(a.toLowerCase());
+        if (!haveOpinion || (v && v.exact === true)) if (!out.some(o => o.toLowerCase() === a.toLowerCase())) out.push(a);
+    }
+    return out;
+}

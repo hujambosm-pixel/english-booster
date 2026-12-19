@@ -8,7 +8,8 @@ import MistakesPanel from './MistakesPanel.jsx' // 🆕 V17.07
 import MistakesView from './MistakesView.jsx'
 import FixIt from './FixIt.jsx' // 🆕 V17.08
 import { patternKey, dueQuery } from './mistakes.js'
-import { reviewInstructions, parseProposals, secondOpinionPrompt, applyOps, lastJsonArray, validId } from './externalReview.js' // 🆕 V17.13
+import { reviewInstructions, parseProposals, applyOps, lastJsonArray, validId, termCheckPrompt, termVerdicts, initialFinal, splitSyn } from './externalReview.js' // 🆕 V17.13
+import SynonymMerge from './SynonymMerge.jsx' // 🆕 V17.16
 import { lookupMeanings, enrichWord, pickSensePrompt, verifyStoredWord, measuredFrequency, FAMILIES as WORD_FAMILIES } from './wordData.js' // 🆕 V16.7
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
 import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE, buildDailyPlan, dueForecast, localDay, memoryChange } from './memory.js' // 🆕 V16.0
@@ -470,7 +471,27 @@ ALTER TABLE vocabulary_v4
                     try { flaggedFields = (JSON.parse((existing && existing.verify_notes) || '[]') || []).map(i => i.field); } catch (e) {}
                     const keep = ['family', 'synonyms', 'context', 'usage_level'].filter(k => existing && existing[k] && !flaggedFields.includes(k));
                     const r = await enrichWord(t, existing || {}, aiAsk, { senseIndex, keep });
-                    setVerifyPanel(p => ({ ...p, step: 'result', result: r, edit: { ...r.data } }));
+                    // 🆕 V17.16: synonyms go into the two-column editor, with a per-word second opinion
+                    const current = splitSyn(existing && existing.synonyms);
+                    const proposed = splitSyn(r.proposals && r.proposals.synonyms);
+                    const lowIn = (arr, x) => arr.some(a => a.toLowerCase() === x.toLowerCase());
+                    const suggestions = proposed.filter(x => !lowIn(current, x)).map(term => ({ term, why: 'proposed by the AI fill' }));
+                    const checkRemoved = (r.check && r.check.removed) || [];
+                    const synKept = (r.kept || []).includes('synonyms');
+                    const removals = current.filter(c => lowIn(checkRemoved, c) || (!synKept && proposed.length && !lowIn(proposed, c)))
+                        .map(term => ({ term, why: lowIn(checkRemoved, term) ? 'the check says it is not exact for this meaning' : 'not in the AI\'s list for this meaning' }));
+                    let verdicts = new Map(), by = '', dict = new Set();
+                    if (current.length || suggestions.length) {
+                        try {
+                            const v = await aiAsk(termCheckPrompt([{ key: 'w', vocabulary: t, family: r.data.family || (existing && existing.family), context: (existing && existing.context) || r.data.context, terms: [...current, ...suggestions.map(x => x.term)] }]));
+                            const w = ((v && v.words) || [])[0];
+                            if (w) { verdicts = termVerdicts(w); by = aiLastProviderRef.current || "the app's AI"; }
+                        } catch (e) { console.warn('[Improve] second opinion failed', e); }
+                        dict = new Set(((r.sense && r.sense.synonyms) || []).map(x => x.toLowerCase()));
+                    }
+                    const final = initialFinal(current, removals.map(x => x.term), suggestions.map(x => x.term), verdicts, verdicts.size > 0);
+                    const merge = { current, suggestions, removals, verdicts, by, dict, final };
+                    setVerifyPanel(p => ({ ...p, step: 'result', result: r, merge, edit: { ...r.data, synonyms: final.join(', ') } }));
                 } catch (e) {
                     setVerifyPanel(p => ({ ...p, step: 'error', error: e.message }));
                 }
@@ -6056,7 +6077,7 @@ Return ONLY the JSON object.`;
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
                     if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.15', tables };
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.16', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
@@ -6417,44 +6438,74 @@ Return ONLY the JSON object.`;
                 const { items, skipped } = parseProposals(parsed, byId, FAMILIES);
                 for (const b of badIds) skipped.push({ id: b, reason: 'mistyped id (the external AI changed it) — ask it again for this word' });
                 if (!items.length) return { error: `Nothing applicable.\n\n${skipped.map(x => `${x.word || x.id}: ${x.reason}`).slice(0, 8).join('\n')}`, skipped };
-                for (const it of items) for (const o of it.ops) {
-                    if (o.type === 'context' && !matchVocabularyInText(o.next, it.word).ok) o.flag = 'the new example does not seem to contain the word';
+                // 🆕 V17.16: shape each word for the two-column editor
+                for (const it of items) {
+                    it.current = splitSyn(it.record.synonyms);
+                    it.removals = it.ops.filter(o => o.type === 'remove').map(o => ({ term: o.term, why: o.why }));
+                    it.suggestions = it.ops.filter(o => o.type === 'add').map(o => ({ term: o.term, why: o.why }));
+                    it.ctxOp = it.ops.find(o => o.type === 'context') || null;
+                    it.famOp = it.ops.find(o => o.type === 'family') || null;
+                    if (it.ctxOp && !matchVocabularyInText(it.ctxOp.next, it.word).ok) it.ctxOp.flag = 'the new example does not seem to contain the word';
                 }
-                let secondOpinionError = '';
+                const secondOpinionError = await addSecondOpinion(items);
+                return { items, changes: items.flatMap(it => it.ops), skipped, secondOpinionError, answers, badIds };
+            }
+            // 🆕 V17.16: "is X an exact synonym here?" for every term of every word, then the starting Final column
+            async function addSecondOpinion(items) {
+                let err = '';
+                for (const it of items) { it.verdicts = new Map(); it.by = ''; it.dict = it.dict || new Set(); }
                 try {
-                    for (let i = 0; i < items.length; i += 10) {
-                        const r = await aiAsk(secondOpinionPrompt(items.slice(i, i + 10)));
-                        const byKey = new Map(((r && r.verdicts) || []).map(v => [String(v.key || '').replace(/^\[|\]$/g, ''), v]));
-                        for (const it of items.slice(i, i + 10)) for (const o of it.ops) {
-                            const v = byKey.get(o.key);
-                            if (v) { o.agree = v.agree === true; o.why2 = String(v.why || ''); o.by = aiLastProviderRef.current || 'the app\'s AI'; }
+                    for (let i = 0; i < items.length; i += 8) {
+                        const chunk = items.slice(i, i + 8);
+                        const r = await aiAsk(termCheckPrompt(chunk.map(it => ({ key: it.id, vocabulary: it.word, family: it.record.family, context: it.record.context,
+                            terms: [...it.current, ...it.suggestions.map(x => x.term)], newContext: it.ctxOp && it.ctxOp.next, newFamily: it.famOp && it.famOp.next }))));
+                        const by = aiLastProviderRef.current || "the app's AI";
+                        const byKey = new Map(((r && r.words) || []).map(v => [String(v.key || '').replace(/^\[|\]$/g, ''), v]));
+                        for (const it of chunk) {
+                            const v = byKey.get(String(it.id));
+                            if (!v) continue;
+                            it.verdicts = termVerdicts(v); it.by = by;
+                            it.ctxOk = v.context_ok; it.ctxWhy = String(v.context_why || ''); it.famOk = v.family_ok;
                         }
                     }
-                } catch (e) { console.warn('[Review import] second opinion failed', e); secondOpinionError = e.message || 'failed'; }
+                } catch (e) { console.warn('[Review import] second opinion failed', e); err = e.message || 'failed'; }
                 await Promise.all(items.map(async it => {
-                    if (!it.ops.some(o => o.type === 'add')) return;
+                    if (!it.suggestions.length) return;
                     try {
                         const senses = await lookupMeanings(it.word);
-                        const dict = new Set(senses.flatMap(x => x.synonyms || []).map(x => x.toLowerCase()));
-                        for (const o of it.ops) if (o.type === 'add' && dict.has(o.term.toLowerCase())) o.dict = true;
+                        it.dict = new Set(senses.flatMap(x => x.synonyms || []).map(x => x.toLowerCase()));
                     } catch (e) {}
                 }));
-                return { items, changes: items.flatMap(it => it.ops), skipped, secondOpinionError, answers, badIds };
+                for (const it of items) {
+                    const have = it.verdicts.size > 0;
+                    it.haveOpinion = have;
+                    it.initial = {
+                        final: initialFinal(it.current, it.removals.map(r => r.term), it.suggestions.map(x => x.term), it.verdicts, have),
+                        ctx: it.ctxOp ? (it.ctxOk === true && !it.ctxOp.flag ? 'new' : 'current') : null,
+                        fam: it.famOp ? (it.famOk === true ? 'new' : 'current') : null
+                    };
+                }
+                return err;
             }
 
 
             async function applyReviewChanges() {
                 if (!reviewPreview?.items) return;
-                // 🆕 V17.13: only the ticked changes, applied on top of what the word already has
+                // 🆕 V17.16: what the two-column editor shows as Final is what gets saved
                 const byRecord = new Map();
                 let opsChosen = 0;
                 for (const it of reviewPreview.items) {
-                    const chosen = it.ops.filter(o => reviewChecked[o.key]);
-                    if (!chosen.length) continue;
-                    opsChosen += chosen.length;
-                    byRecord.set(it.id, { record: it.record, fields: applyOps(it.record, chosen), n: chosen.length });
+                    const st = reviewChecked[it.id] || it.initial;
+                    const fields = {};
+                    const finalTxt = st.final.join(', ');
+                    if (finalTxt !== it.current.join(', ')) fields.synonyms = finalTxt;
+                    if (st.ctx === 'new' && it.ctxOp) fields.context = it.ctxOp.next;
+                    if (st.fam === 'new' && it.famOp) fields.family = it.famOp.next;
+                    if (!Object.keys(fields).length) continue;
+                    opsChosen++;
+                    byRecord.set(it.id, { record: it.record, fields, n: 1 });
                 }
-                if (!opsChosen) { alert('No changes ticked.'); return; }
+                if (!opsChosen) { alert('Nothing to change: the Final column is the same as now.'); return; }
                 setReviewBusy(true);
                 let applied = 0;
                 const failures = [];
@@ -8046,7 +8097,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.15</span>
+                                        English Booster <span className="version-text">v17.16</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -9324,67 +9375,54 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                 /* ── step 2: preview before writing ── */
                                 ) : reviewPreview?.items ? (
                                     <div className="mt-4">
-                                        <p className="text-slate-300 text-sm mb-1">
-                                            {reviewPreview.changes.length} proposed change{reviewPreview.changes.length === 1 ? '' : 's'} in {reviewPreview.items.length} word{reviewPreview.items.length === 1 ? '' : 's'}. Everything else stays as it is.
-                                        </p>
-                                        <p className="text-xs text-slate-400 mb-3">
-                                            Strikethrough = remove · + = add · under each one, the external AI's reason. ✓ Verified = the app's AI agrees (ticked) · ⚠ = it disagrees (unticked) · 📖 = also in the dictionary.
-                                            {reviewPreview.answers > 1 && <span className="block text-sky-300 mt-1">ℹ The paste had {reviewPreview.answers} answers: the last one is used (usually the AI's corrected version).</span>}
-                                            {reviewPreview.badIds && reviewPreview.badIds.length > 0 && <span className="block text-orange-300 mt-1">⚠ {reviewPreview.badIds.length} id{reviewPreview.badIds.length > 1 ? 's were' : ' was'} mistyped by the AI and left out: {reviewPreview.badIds.join(', ')}</span>}
-                                            {reviewPreview.secondOpinionError && <span className="text-orange-300"> Second opinion unavailable ({reviewPreview.secondOpinionError}): everything is ticked, check it yourself.</span>}
-                                        </p>
-                                        <div className="space-y-3 mb-4 max-h-[52vh] overflow-y-auto custom-scroll pr-1">
+                                        {/* 🆕 V17.16: one card per word — synonyms in two columns, example and family as a choice */}
+                                        <p className="text-slate-300 text-sm mb-1">{reviewPreview.items.length} word{reviewPreview.items.length === 1 ? '' : 's'} with proposals. The <b className="text-teal-300">Final</b> column is what will be saved — click or drag words to move them.</p>
+                                        {reviewPreview.answers > 1 && <p className="text-xs text-sky-300">ℹ The paste had {reviewPreview.answers} answers: the last one is used.</p>}
+                                        {reviewPreview.badIds && reviewPreview.badIds.length > 0 && <p className="text-xs text-orange-300">⚠ Mistyped id{reviewPreview.badIds.length > 1 ? 's' : ''} left out: {reviewPreview.badIds.join(', ')}</p>}
+                                        {reviewPreview.secondOpinionError && (
+                                            <p className="text-xs text-orange-300 mt-1">No second opinion right now ({reviewPreview.secondOpinionError}). Nothing is removed until it's checked.{' '}
+                                                <button type="button" disabled={reviewBusy} onClick={async () => { setReviewBusy(true); const err = await addSecondOpinion(reviewPreview.items); const t = {}; reviewPreview.items.forEach(it => { t[it.id] = { ...it.initial }; }); setReviewChecked(t); setReviewPreview(p => ({ ...p, secondOpinionError: err })); setReviewBusy(false); }} className="underline font-bold text-orange-200 hover:text-white">↻ Get second opinion</button>
+                                            </p>
+                                        )}
+                                        <div className="space-y-3 my-3 max-h-[56vh] overflow-y-auto custom-scroll pr-1">
                                             {reviewPreview.items.map(it => {
-                                                const removed = new Set(it.ops.filter(o => o.type === 'remove').map(o => o.term.toLowerCase()));
-                                                const kept = String(it.record.synonyms || '').split(/[,;]/).map(x => x.trim()).filter(x => x && !removed.has(x.toLowerCase()));
-                                                // 🆕 V17.15: grouped by field; the check of the app's AI sits on the same line
-                                                const badge = o => o.agree === true
-                                                    ? <span className="ml-2 text-[11px] font-bold text-green-400 whitespace-nowrap" title={o.why2 || ''}>✓ Verified by {o.by}</span>
-                                                    : o.agree === false ? <span className="ml-2 text-[11px] font-bold text-amber-300 whitespace-nowrap">⚠ {o.by} disagrees</span> : null;
-                                                const line = (o, main) => (
-                                                    <label key={o.key} className={`flex gap-2.5 py-1.5 px-2 rounded-lg cursor-pointer ${o.agree === false ? 'bg-amber-900/15' : 'hover:bg-white/5'}`}>
-                                                        <input type="checkbox" checked={!!reviewChecked[o.key]} onChange={e => setReviewChecked(prev => ({ ...prev, [o.key]: e.target.checked }))} className="mt-1 w-4 h-4 flex-shrink-0" />
-                                                        <span className="text-xs min-w-0 flex-1">
-                                                            <span className="flex flex-wrap items-baseline">{main}{badge(o)}</span>
-                                                            {o.why && <span className="block text-slate-400 mt-0.5">{o.why}</span>}
-                                                            {o.agree === false && o.why2 && <span className="block text-amber-300/90 mt-0.5">{o.by}: {o.why2}</span>}
-                                                            {o.flag && <span className="block text-amber-300">⚠ {o.flag}</span>}
-                                                        </span>
-                                                    </label>
-                                                );
-                                                const syn = it.ops.filter(o => o.type === 'remove' || o.type === 'add');
-                                                const ctx = it.ops.filter(o => o.type === 'context');
-                                                const fam = it.ops.filter(o => o.type === 'family');
-                                                const field = (title, extra, children) => (
-                                                    <div className="mt-2">
-                                                        <div className="text-[10px] font-black uppercase tracking-widest text-slate-500 px-2">{title}{extra && <span className="normal-case tracking-normal font-normal ml-2">{extra}</span>}</div>
-                                                        {children}
+                                                const st = reviewChecked[it.id] || it.initial;
+                                                const setSt = patch => setReviewChecked(prev => ({ ...prev, [it.id]: { ...(prev[it.id] || it.initial), ...patch } }));
+                                                const choice = (title, key, curText, newText, why, ok, problem) => (
+                                                    <div className="mt-3">
+                                                        <div className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">{title}</div>
+                                                        {[['current', curText || '(empty)', 'keep current'], ['new', newText, 'use proposal']].map(([val, txt, lab]) => (
+                                                            <label key={val} className={`flex gap-2 items-start p-2 rounded-lg cursor-pointer border ${st[key] === val ? 'border-teal-500/50 bg-teal-950/30' : 'border-transparent hover:bg-white/5'}`}>
+                                                                <input type="radio" checked={st[key] === val} onChange={() => setSt({ [key]: val })} className="mt-0.5" />
+                                                                <span className="text-xs"><span className="text-slate-400">{lab}{val === 'new' && problem ? ` (${problem})` : ''}: </span><span className={val === 'new' ? 'text-green-200' : 'text-slate-200'}>{txt}</span></span>
+                                                            </label>
+                                                        ))}
+                                                        <div className="text-[11px] text-slate-400 px-2">{why ? <>External AI: {why}</> : null}{ok === true ? <span className="text-green-400"> · ✓ {it.by} agrees</span> : ok === false ? <span className="text-amber-300"> · ⚠ {it.by} disagrees{it.ctxWhy && key === 'ctx' ? `: ${it.ctxWhy}` : ''}</span> : null}</div>
                                                     </div>
                                                 );
                                                 return (
                                                     <div key={it.id} className="p-3 rounded-xl bg-slate-800/50 border border-slate-700/60">
                                                         <p className="text-white font-black text-sm">{it.word} <span className="text-slate-500 font-normal text-xs ml-1">{it.record.family}</span></p>
-                                                        {syn.length > 0 && field('Synonyms', kept.length ? `unchanged: ${kept.join(', ')}` : '', syn.map(o => line(o,
-                                                            o.type === 'remove' ? <span className="text-red-300 line-through font-semibold">{o.term}</span>
-                                                                : <span className="text-green-300 font-bold">+ {o.term}{o.dict && <span title="Also listed as a synonym in the dictionary"> 📖</span>}</span>)))}
-                                                        {ctx.length > 0 && field('Context', '', ctx.map(o => line(o,
-                                                            <span className="block w-full"><span className="block text-red-300/80 line-through">{it.record.context || '(empty)'}</span><span className="block text-green-300">{o.next}</span>{o.problem && <span className="text-[10px] uppercase text-slate-500">{o.problem}</span>}</span>)))}
-                                                        {fam.length > 0 && field('Family', '', fam.map(o => line(o,
-                                                            <span><span className="line-through text-red-300/80">{it.record.family || '—'}</span> → <span className="text-green-300 font-semibold">{o.next}</span></span>)))}
-                                                        {!ctx.length && it.record.context && <p className="text-[11px] text-slate-500 italic mt-2 px-2">Context unchanged: “{it.record.context}”</p>}
+                                                        {it.record.context && <p className="text-[11px] text-slate-400 italic mb-2">“{it.record.context}”</p>}
+                                                        {(it.removals.length > 0 || it.suggestions.length > 0) && (
+                                                            <div className="mt-1">
+                                                                <div className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">Synonyms</div>
+                                                                <SynonymMerge current={it.current} suggestions={it.suggestions} removals={it.removals} verdicts={it.verdicts} by={it.by || 'second opinion'} source="External AI"
+                                                                    dict={it.dict || new Set()} final={st.final} onChange={f => setSt({ final: f })} />
+                                                            </div>
+                                                        )}
+                                                        {it.ctxOp && choice('Example (context)', 'ctx', it.record.context, it.ctxOp.next, it.ctxOp.why, it.ctxOk, it.ctxOp.problem)}
+                                                        {it.ctxOp && it.ctxOp.flag && <p className="text-[11px] text-amber-300 px-2">⚠ {it.ctxOp.flag}</p>}
+                                                        {it.famOp && choice('Family', 'fam', it.record.family, it.famOp.next, it.famOp.why, it.famOk)}
                                                     </div>
                                                 );
                                             })}
                                         </div>
-                                        {reviewPreview.skipped?.length > 0 && (
-                                            <p className="text-slate-500 text-xs mb-4">
-                                                {reviewPreview.skipped.length} entr{reviewPreview.skipped.length === 1 ? 'y' : 'ies'} skipped — listed after applying.
-                                            </p>
-                                        )}
+                                        {reviewPreview.skipped?.length > 0 && <p className="text-slate-500 text-xs mb-3">{reviewPreview.skipped.length} entr{reviewPreview.skipped.length === 1 ? 'y' : 'ies'} skipped — listed after applying.</p>}
                                         <div className="flex gap-3">
                                             <button onClick={() => setReviewPreview(null)} disabled={reviewBusy} className="flex-1 bg-slate-700 hover:bg-slate-600 text-white py-3 rounded-2xl font-black uppercase text-sm disabled:opacity-50">Back</button>
                                             <button onClick={applyReviewChanges} disabled={reviewBusy} className="flex-[2] bg-teal-600 hover:bg-teal-500 text-white py-3 rounded-2xl font-black uppercase text-sm disabled:opacity-50">
-                                                {reviewBusy ? 'Applying…' : `Apply ${reviewPreview.changes.filter(c => reviewChecked[c.key]).length} change(s)`}
+                                                {reviewBusy ? 'Working…' : 'Apply'}
                                             </button>
                                         </div>
                                     </div>
@@ -9409,7 +9447,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 setReviewBusy(false);
                                                 if (result.error) { alert('⚠️ ' + result.error); return; }
                                                 const ticked = {};
-                                                result.changes.forEach(c => { ticked[c.key] = c.agree !== false; }); // 🆕 V17.13: disagreements start unticked
+                                                (result.items || []).forEach(it => { ticked[it.id] = { ...it.initial }; }); // 🆕 V17.16: editor state per word
                                                 setReviewChecked(ticked);
                                                 setReviewPreview(result);
                                             }}
@@ -13729,10 +13767,23 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             <Row label="Family" k="family">
                                                 <select value={ed.family || ''} onChange={e => setEd('family', e.target.value)} className="w-full mt-1 p-2 rounded-lg font-bold">{WORD_FAMILIES.map(f => <option key={f} value={f}>{f}</option>)}</select>
                                             </Row>
-                                            <Row label="Synonyms" k="synonyms">
-                                                <input value={ed.synonyms || ''} onChange={e => setEd('synonyms', e.target.value)} className="w-full mt-1 p-2 rounded-lg" />
-                                                {(r.check.removed || []).length > 0 && <div className="text-xs text-red-300 mt-1">Removed by the check (not exact for this meaning): {r.check.removed.map((x, n) => <button key={n} type="button" title="Add it back" onClick={() => setEd('synonyms', [ed.synonyms, x].filter(Boolean).join(', '))} className="underline hover:text-white mr-1">+ {x}</button>)}</div>}
-                                            </Row>
+                                            {/* 🆕 V17.16: synonyms in two columns — Final is what Accept puts in the form */}
+                                            <div>
+                                                <div className="flex items-center justify-between mb-1"><span className="text-[11px] uppercase font-black text-slate-300 tracking-widest">Synonyms</span><span className="text-[11px] text-slate-400">click or drag to move</span></div>
+                                                {verifyPanel.merge ? (
+                                                    <SynonymMerge current={verifyPanel.merge.current} suggestions={verifyPanel.merge.suggestions} removals={verifyPanel.merge.removals}
+                                                        verdicts={verifyPanel.merge.verdicts} by={verifyPanel.merge.by || 'second opinion'} source="AI fill" dict={verifyPanel.merge.dict}
+                                                        final={verifyPanel.merge.final}
+                                                        onChange={f => setVerifyPanel(p => ({ ...p, merge: { ...p.merge, final: f }, edit: { ...p.edit, synonyms: f.join(', ') } }))} />
+                                                ) : <input value={ed.synonyms || ''} onChange={e => setEd('synonyms', e.target.value)} className="w-full mt-1 p-2 rounded-lg" />}
+                                                {verifyPanel.merge && (
+                                                    <form className="flex gap-2 mt-2" onSubmit={e => { e.preventDefault(); const v = e.target.elements.addsyn.value.trim(); if (!v) return; setVerifyPanel(p => { const f = p.merge.final.some(x => x.toLowerCase() === v.toLowerCase()) ? p.merge.final : [...p.merge.final, v]; return { ...p, merge: { ...p.merge, final: f }, edit: { ...p.edit, synonyms: f.join(', ') } }; }); e.target.reset(); }}>
+                                                        <input name="addsyn" placeholder="Add your own synonym…" className="flex-1 p-2 rounded-lg text-xs" />
+                                                        <button className="px-3 rounded-lg bg-slate-700 hover:bg-slate-600 text-white text-xs font-bold">+ Add</button>
+                                                    </form>
+                                                )}
+                                                {!verifyPanel.merge?.by && verifyPanel.merge && (verifyPanel.merge.current.length + verifyPanel.merge.suggestions.length) > 0 && <div className="text-[11px] text-orange-300 mt-1">No second opinion right now (AI quota): nothing of yours was removed.</div>}
+                                            </div>
                                             <Row label="Frequency" k="usage_level">
                                                 <select value={ed.usage_level || ''} onChange={e => setEd('usage_level', e.target.value)} className="w-full mt-1 p-2 rounded-lg font-bold">
                                                     <option value="">—</option>{['very common', 'common', 'uncommon', 'rare'].map(u => <option key={u} value={u}>{u}</option>)}
