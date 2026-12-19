@@ -1,0 +1,127 @@
+// 🆕 V17.13: external AI review — a verdict per synonym (keep / remove / add) with a reason, never a rewrite.
+// What the learner already has is kept unless there is a clear reason; every change can be ticked one by one.
+
+export const REVIEW_FIELDS_V2 = ['synonyms', 'context', 'family'];
+
+export function reviewInstructions(families) {
+    return `You are an expert lexicographer reviewing a C1 learner's vocabulary records. Your job is to JUDGE what they already have and improve it only where there is a clear reason — not to rewrite it.
+
+For each record you get: id, vocabulary, family, synonyms (comma-separated) and context (an example sentence that shows which SENSE of the word the learner is studying).
+
+━━━ SYNONYMS: EXACT SYNONYMS ━━━
+A synonym is valid if it means EXACTLY the same as the vocabulary item IN THE SENSE SHOWN BY THE CONTEXT, even if it would not fit word-for-word in that sentence.
+✗ Not valid: related words, broader or narrower words, words for a different sense, approximate paraphrases.
+• KEEP every current synonym that is valid. Keeping is the default.
+• REMOVE a current synonym only if it is clearly not an exact synonym in this sense, and say why.
+• ADD a synonym only if it is an exact synonym that is clearly missing and common enough to be useful; say why.
+• Never remove all synonyms unless you add valid ones.
+
+━━━ CONTEXT ━━━
+Change the context sentence ONLY if it has a real problem: "unnatural" (a native speaker would not say it), "wrong sense", "grammar", or "missing word" (the item is not in it). Style preferences are NOT a reason.
+
+━━━ FAMILY ━━━
+Change it only if it is wrong. Must be exactly one of: ${families.join(', ')}.
+
+━━━ WHAT TO RETURN ━━━
+A JSON array with ONLY the records where you propose at least one change. Each entry:
+{"id": "...",
+ "remove": [{"term": "banish", "why": "max 15 words"}],
+ "add": [{"term": "cold-shoulder", "why": "max 15 words"}],
+ "context": {"new": "the corrected sentence", "problem": "unnatural|wrong sense|grammar|missing word", "why": "max 15 words"},
+ "family": {"new": "Verb", "why": "max 15 words"}}
+Leave out any key you don't use. Do not include records that are fine.
+If nothing needs changing, return exactly: []
+
+The records are in the JSON array at the end of this message — read every one.
+
+`;
+}
+
+export const splitSyn = s => String(s || '').split(/[,;]/).map(x => x.trim()).filter(Boolean);
+const same = (a, b) => a.toLowerCase().replace(/\s+/g, ' ') === b.toLowerCase().replace(/\s+/g, ' ');
+
+/**
+ * Turn the pasted answer into per-word proposals: [{ id, word, record, ops: [{ key, type, term|next, why, problem }] }], plus skipped.
+ * The old format ({"synonyms": "a, b"}) is still read, as a difference against what the word has.
+ */
+export function parseProposals(parsed, byId, families) {
+    const items = [], skipped = [];
+    for (const entry of parsed) {
+        if (!entry || typeof entry !== 'object') { skipped.push({ id: '—', reason: 'not an object' }); continue; }
+        const id = entry.id != null ? String(entry.id) : '';
+        const rec = byId.get(id);
+        if (!rec) { skipped.push({ id: id || '—', reason: 'id not found in the database' }); continue; }
+        const current = splitSyn(rec.synonyms);
+        const ops = [];
+        const push = op => ops.push({ ...op, key: `${id}::${op.type}::${op.term || op.next || ''}` });
+        // new format
+        for (const r of Array.isArray(entry.remove) ? entry.remove : []) {
+            const term = String((r && r.term) || r || '').trim();
+            const hit = current.find(c => same(c, term));
+            if (hit) push({ type: 'remove', term: hit, why: String(r.why || '').trim() });
+        }
+        for (const a of Array.isArray(entry.add) ? entry.add : []) {
+            const term = String((a && a.term) || a || '').trim();
+            if (!term || same(term, rec.vocabulary) || current.some(c => same(c, term))) continue;
+            push({ type: 'add', term, why: String(a.why || '').trim() });
+        }
+        if (entry.context && typeof entry.context === 'object' && String(entry.context.new || '').trim() && String(entry.context.new).trim() !== String(rec.context || '').trim()) {
+            push({ type: 'context', next: String(entry.context.new).trim(), problem: String(entry.context.problem || '').trim(), why: String(entry.context.why || '').trim() });
+        }
+        if (entry.family && typeof entry.family === 'object' && families.includes(String(entry.family.new || '').trim()) && entry.family.new !== rec.family) {
+            push({ type: 'family', next: String(entry.family.new).trim(), why: String(entry.family.why || '').trim() });
+        }
+        // old format: a whole field → only the differences, without reasons
+        if (typeof entry.synonyms === 'string') {
+            const next = splitSyn(entry.synonyms);
+            if (next.length) {
+                for (const c of current) if (!next.some(n => same(n, c))) push({ type: 'remove', term: c, why: '(no reason given)' });
+                for (const n of next) if (!current.some(c => same(n, c)) && !same(n, rec.vocabulary)) push({ type: 'add', term: n, why: '(no reason given)' });
+            } else skipped.push({ id, word: rec.vocabulary, reason: 'the AI proposed deleting ALL synonyms without new ones — not applied' });
+        }
+        if (typeof entry.context === 'string' && entry.context.trim() && entry.context.trim() !== String(rec.context || '').trim()) push({ type: 'context', next: entry.context.trim(), why: '(no reason given)' });
+        if (typeof entry.family === 'string' && families.includes(entry.family.trim()) && entry.family.trim() !== rec.family) push({ type: 'family', next: entry.family.trim(), why: '(no reason given)' });
+
+        // safety: never leave a word without synonyms
+        const removes = ops.filter(o => o.type === 'remove').length, adds = ops.filter(o => o.type === 'add').length;
+        if (current.length && removes >= current.length && !adds) {
+            skipped.push({ id, word: rec.vocabulary, reason: 'would remove every synonym without adding any — removals not applied' });
+            for (let i = ops.length - 1; i >= 0; i--) if (ops[i].type === 'remove') ops.splice(i, 1);
+        }
+        if (ops.length) items.push({ id, word: rec.vocabulary, record: rec, ops });
+        else if (!skipped.some(s => s.id === id)) skipped.push({ id, word: rec.vocabulary, reason: 'nothing to change' });
+    }
+    return { items, skipped };
+}
+
+/** A second opinion from the app's own AI on every proposed change. */
+export function secondOpinionPrompt(items) {
+    const lines = items.map(it => {
+        const r = it.record;
+        const ops = it.ops.map(o => o.type === 'remove' ? `  [${o.key}] REMOVE synonym "${o.term}" — reason given: ${o.why || '—'}`
+            : o.type === 'add' ? `  [${o.key}] ADD synonym "${o.term}" — reason given: ${o.why || '—'}`
+            : o.type === 'context' ? `  [${o.key}] REPLACE example with "${o.next}" — problem: ${o.problem || '—'}; ${o.why || ''}`
+            : `  [${o.key}] CHANGE family to ${o.next} — ${o.why || ''}`).join('\n');
+        return `WORD: "${r.vocabulary}" (${r.family || '?'})\n  sense shown by the example: "${r.context || '—'}"\n  current synonyms: ${r.synonyms || '—'}\n${ops}`;
+    }).join('\n\n');
+    return `You are a second, independent expert lexicographer. Another AI proposed changes to a C1 learner's vocabulary records. For EACH proposed change, say whether you agree.
+Criteria: synonyms must be EXACT synonyms in the sense shown by the example (they need not fit word-for-word in the sentence); keep what is valid; a new example sentence is only justified by a real problem (unnatural, wrong sense, grammar, missing word), not style.
+
+${lines}
+
+Reply ONLY with JSON: {"verdicts": [{"key": "the [key] exactly as given", "agree": true|false, "why": "max 15 words"}]}`;
+}
+
+/** The record's new fields after the chosen changes (everything else stays as it was). */
+export function applyOps(record, ops) {
+    const out = {};
+    const removes = ops.filter(o => o.type === 'remove').map(o => o.term);
+    const adds = ops.filter(o => o.type === 'add').map(o => o.term);
+    if (removes.length || adds.length) {
+        const kept = splitSyn(record.synonyms).filter(c => !removes.some(r => same(r, c)));
+        out.synonyms = [...kept, ...adds.filter(a => !kept.some(k => same(k, a)))].join(', ');
+    }
+    const ctx = ops.find(o => o.type === 'context'); if (ctx) out.context = ctx.next;
+    const fam = ops.find(o => o.type === 'family'); if (fam) out.family = fam.next;
+    return out;
+}
