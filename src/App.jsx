@@ -358,6 +358,7 @@ ALTER TABLE vocabulary_v4
             // AI call for word data: Groq first (generous quota), Gemini if Groq fails
             // 🆕 V17.09: a busy Groq (too many requests per minute) is waited for and retried, then the fast model,
             // then Gemini. When everything fails, the error says why.
+            const aiLastProviderRef = useRef(''); // 🆕 V17.15: which AI gave the last answer
             async function aiAsk(prompt, json = true) {
                 const system = 'You are an expert British English lexicographer. Be precise. Reply ONLY with valid JSON when asked for JSON.';
                 const reasons = [];
@@ -374,7 +375,7 @@ ALTER TABLE vocabulary_v4
                                 });
                                 if (res.ok) {
                                     const text = stripReasoningBlocks((await res.json()).choices?.[0]?.message?.content || '').trim();
-                                    if (text) return json ? parseLooseJson(text) : text;
+                                    if (text) { aiLastProviderRef.current = 'Groq'; return json ? parseLooseJson(text) : text; }
                                     reasons.push(`${model}: empty answer`);
                                     break;
                                 }
@@ -394,6 +395,7 @@ ALTER TABLE vocabulary_v4
                 if (geminiApiKey.trim() && !readGeminiQuota().exhausted) {
                     try {
                         const text = await callGemini(geminiApiKey.trim(), system, prompt, 'Word data', { json, maxOutputTokens: 1200, temperature: 0.2, timeoutMs: 25000 });
+                        aiLastProviderRef.current = 'Gemini';
                         return json ? parseLooseJson(text) : text;
                     } catch (e) { reasons.push('Gemini: ' + (e.message || 'failed')); }
                 } else reasons.push(geminiApiKey.trim() ? "Gemini's daily quota is used up" : 'no Gemini key');
@@ -6054,7 +6056,7 @@ Return ONLY the JSON object.`;
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
                     if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.14', tables };
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.15', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
@@ -6425,7 +6427,7 @@ Return ONLY the JSON object.`;
                         const byKey = new Map(((r && r.verdicts) || []).map(v => [String(v.key || '').replace(/^\[|\]$/g, ''), v]));
                         for (const it of items.slice(i, i + 10)) for (const o of it.ops) {
                             const v = byKey.get(o.key);
-                            if (v) { o.agree = v.agree === true; o.why2 = String(v.why || ''); }
+                            if (v) { o.agree = v.agree === true; o.why2 = String(v.why || ''); o.by = aiLastProviderRef.current || 'the app\'s AI'; }
                         }
                     }
                 } catch (e) { console.warn('[Review import] second opinion failed', e); secondOpinionError = e.message || 'failed'; }
@@ -8044,7 +8046,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.14</span>
+                                        English Booster <span className="version-text">v17.15</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -9326,7 +9328,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             {reviewPreview.changes.length} proposed change{reviewPreview.changes.length === 1 ? '' : 's'} in {reviewPreview.items.length} word{reviewPreview.items.length === 1 ? '' : 's'}. Everything else stays as it is.
                                         </p>
                                         <p className="text-xs text-slate-400 mb-3">
-                                            Each change has the external AI's reason. 🤝 = the app's AI agrees (ticked) · ⚠ = it disagrees (unticked) · 📖 = also in the dictionary.
+                                            Strikethrough = remove · + = add · under each one, the external AI's reason. ✓ Verified = the app's AI agrees (ticked) · ⚠ = it disagrees (unticked) · 📖 = also in the dictionary.
                                             {reviewPreview.answers > 1 && <span className="block text-sky-300 mt-1">ℹ The paste had {reviewPreview.answers} answers: the last one is used (usually the AI's corrected version).</span>}
                                             {reviewPreview.badIds && reviewPreview.badIds.length > 0 && <span className="block text-orange-300 mt-1">⚠ {reviewPreview.badIds.length} id{reviewPreview.badIds.length > 1 ? 's were' : ' was'} mistyped by the AI and left out: {reviewPreview.badIds.join(', ')}</span>}
                                             {reviewPreview.secondOpinionError && <span className="text-orange-300"> Second opinion unavailable ({reviewPreview.secondOpinionError}): everything is ticked, check it yourself.</span>}
@@ -9335,30 +9337,41 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             {reviewPreview.items.map(it => {
                                                 const removed = new Set(it.ops.filter(o => o.type === 'remove').map(o => o.term.toLowerCase()));
                                                 const kept = String(it.record.synonyms || '').split(/[,;]/).map(x => x.trim()).filter(x => x && !removed.has(x.toLowerCase()));
-                                                const row = o => {
-                                                    const label = o.type === 'remove' ? <><span className="text-red-300 line-through">{o.term}</span> <span className="text-slate-400">remove</span></>
-                                                        : o.type === 'add' ? <><span className="text-green-300 font-bold">+ {o.term}</span> <span className="text-slate-400">add</span>{o.dict && <span title="Also listed as a synonym in the dictionary"> 📖</span>}</>
-                                                        : o.type === 'context' ? <><span className="text-slate-400">new example{o.problem ? ` (${o.problem})` : ''}:</span><span className="block text-red-300/80 line-through">{it.record.context || '(empty)'}</span><span className="block text-green-300">{o.next}</span></>
-                                                        : <><span className="text-slate-400">family:</span> <span className="line-through text-red-300/80">{it.record.family || '—'}</span> → <span className="text-green-300">{o.next}</span></>;
-                                                    return (
-                                                        <label key={o.key} className={`flex gap-2.5 p-2 rounded-lg cursor-pointer ${o.agree === false ? 'bg-amber-900/15' : 'hover:bg-white/5'}`}>
-                                                            <input type="checkbox" checked={!!reviewChecked[o.key]} onChange={e => setReviewChecked(prev => ({ ...prev, [o.key]: e.target.checked }))} className="mt-1 w-4 h-4 flex-shrink-0" />
-                                                            <span className="text-xs min-w-0 flex-1">
-                                                                {label}
-                                                                {o.why && <span className="block text-slate-300 mt-0.5">💬 {o.why}</span>}
-                                                                {o.agree === true && <span className="block text-teal-300">🤝 Agrees{o.why2 ? `: ${o.why2}` : ''}</span>}
-                                                                {o.agree === false && <span className="block text-amber-300">⚠ The app's AI disagrees{o.why2 ? `: ${o.why2}` : ''}</span>}
-                                                                {o.flag && <span className="block text-amber-300">⚠ {o.flag}</span>}
-                                                            </span>
-                                                        </label>
-                                                    );
-                                                };
+                                                // 🆕 V17.15: grouped by field; the check of the app's AI sits on the same line
+                                                const badge = o => o.agree === true
+                                                    ? <span className="ml-2 text-[11px] font-bold text-green-400 whitespace-nowrap" title={o.why2 || ''}>✓ Verified by {o.by}</span>
+                                                    : o.agree === false ? <span className="ml-2 text-[11px] font-bold text-amber-300 whitespace-nowrap">⚠ {o.by} disagrees</span> : null;
+                                                const line = (o, main) => (
+                                                    <label key={o.key} className={`flex gap-2.5 py-1.5 px-2 rounded-lg cursor-pointer ${o.agree === false ? 'bg-amber-900/15' : 'hover:bg-white/5'}`}>
+                                                        <input type="checkbox" checked={!!reviewChecked[o.key]} onChange={e => setReviewChecked(prev => ({ ...prev, [o.key]: e.target.checked }))} className="mt-1 w-4 h-4 flex-shrink-0" />
+                                                        <span className="text-xs min-w-0 flex-1">
+                                                            <span className="flex flex-wrap items-baseline">{main}{badge(o)}</span>
+                                                            {o.why && <span className="block text-slate-400 mt-0.5">{o.why}</span>}
+                                                            {o.agree === false && o.why2 && <span className="block text-amber-300/90 mt-0.5">{o.by}: {o.why2}</span>}
+                                                            {o.flag && <span className="block text-amber-300">⚠ {o.flag}</span>}
+                                                        </span>
+                                                    </label>
+                                                );
+                                                const syn = it.ops.filter(o => o.type === 'remove' || o.type === 'add');
+                                                const ctx = it.ops.filter(o => o.type === 'context');
+                                                const fam = it.ops.filter(o => o.type === 'family');
+                                                const field = (title, extra, children) => (
+                                                    <div className="mt-2">
+                                                        <div className="text-[10px] font-black uppercase tracking-widest text-slate-500 px-2">{title}{extra && <span className="normal-case tracking-normal font-normal ml-2">{extra}</span>}</div>
+                                                        {children}
+                                                    </div>
+                                                );
                                                 return (
                                                     <div key={it.id} className="p-3 rounded-xl bg-slate-800/50 border border-slate-700/60">
                                                         <p className="text-white font-black text-sm">{it.word} <span className="text-slate-500 font-normal text-xs ml-1">{it.record.family}</span></p>
-                                                        {it.record.context && <p className="text-[11px] text-slate-400 italic mb-1">“{it.record.context}”</p>}
-                                                        {kept.length > 0 && <p className="text-[11px] text-slate-400 mb-1">Not touched: {kept.join(', ')}</p>}
-                                                        <div className="space-y-0.5">{it.ops.map(row)}</div>
+                                                        {syn.length > 0 && field('Synonyms', kept.length ? `unchanged: ${kept.join(', ')}` : '', syn.map(o => line(o,
+                                                            o.type === 'remove' ? <span className="text-red-300 line-through font-semibold">{o.term}</span>
+                                                                : <span className="text-green-300 font-bold">+ {o.term}{o.dict && <span title="Also listed as a synonym in the dictionary"> 📖</span>}</span>)))}
+                                                        {ctx.length > 0 && field('Context', '', ctx.map(o => line(o,
+                                                            <span className="block w-full"><span className="block text-red-300/80 line-through">{it.record.context || '(empty)'}</span><span className="block text-green-300">{o.next}</span>{o.problem && <span className="text-[10px] uppercase text-slate-500">{o.problem}</span>}</span>)))}
+                                                        {fam.length > 0 && field('Family', '', fam.map(o => line(o,
+                                                            <span><span className="line-through text-red-300/80">{it.record.family || '—'}</span> → <span className="text-green-300 font-semibold">{o.next}</span></span>)))}
+                                                        {!ctx.length && it.record.context && <p className="text-[11px] text-slate-500 italic mt-2 px-2">Context unchanged: “{it.record.context}”</p>}
                                                     </div>
                                                 );
                                             })}
