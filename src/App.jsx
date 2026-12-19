@@ -2,7 +2,8 @@ import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V15.05
 import MySentence from './MySentence.jsx' // 🆕 V17.02
 import KeyWord from './KeyWord.jsx' // 🆕 V17.04
-import { GOOD_FAMILIES as KEYWORD_FAMILIES } from './keyWord.js'
+import C1Bank, { itemsFromFile, importC1Rows } from './C1Bank.jsx' // 🆕 V17.05
+import { C1_PARTS, C1_SQL } from './keyWord.js'
 import { lookupMeanings, enrichWord, pickSensePrompt, verifyStoredWord, measuredFrequency, FAMILIES as WORD_FAMILIES } from './wordData.js' // 🆕 V16.7
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
 import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE, buildDailyPlan, dueForecast, localDay, memoryChange } from './memory.js' // 🆕 V16.0
@@ -601,23 +602,10 @@ ALTER TABLE vocabulary_v4
                 if (todayRunRef.current && sessionUndoRef.current) sessionUndoRef.current.results = sessionUndoRef.current.results.map(r => r.id === word.id ? { ...r, change } : r);
                 return change;
             }
-            // 🆕 V17.04: 🔑 Key Word (free practice only). Phrasal verbs, idioms, chunks and verbs first.
-            async function loadKeyWord() {
-                try {
-                    const cols = 'id, vocabulary, synonyms, context, family, difficulty, favourite, last_practiced_date' + (memoryState === 'ready' ? ', ' + MEMORY_COLUMNS : '');
-                    const { data, error } = await practiceQuery('current', cols).limit(400);
-                    if (error) throw error;
-                    const usable = (data || []).filter(w => w.vocabulary && !/[/()]/.test(w.vocabulary));
-                    const rank = w => (KEYWORD_FAMILIES.includes(w.family) ? 10 : 0) + smartScore(w);
-                    const pool = usable.map(w => ({ w, s: rank(w) })).sort((a, b) => b.s - a.s).slice(0, 18).map(x => x.w);
-                    if (!pool.length) { alert('No words to practise with the current filters.'); setShowExercisesModal(true); return; }
-                    queueVerify(pool);
-                    setKeyWordPool(pool);
-                } catch (e) { alert('Could not load words: ' + (e.message || e)); }
-            }
-            async function recordKeyWord(word, ev) {
-                const res = await recordEvidence(word, 'recall', ev.success, null, ev.weight);
-                return res && res._change || '';
+            // 🆕 V17.05: 🔑 Key Word works on the Cambridge C1 bank, not on the vocabulary list
+            function openKeyWord() {
+                if (c1State !== 'ready') { setShowExercisesModal(false); setMainView('c1'); return; }
+                setShowExercisesModal(false); setShowKeyWord(true);
             }
             async function loadMySentence() {
                 try {
@@ -2245,6 +2233,13 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const voiceRunningRef = useRef(false);
             const voiceRecognitionRef = useRef(null);
             const voiceScrollRef = useRef(null);
+            // 🆕 V17.05: detect the C1 bank table
+            useEffect(() => {
+                if (!supabase) return;
+                supabase.from('c1_items').select('id').limit(1).then(({ error }) => {
+                    setC1State(!error ? 'ready' : (error.code === '42P01' || error.code === 'PGRST205' || /c1_items/.test(error.message || '')) ? 'missing' : 'missing');
+                });
+            }, [supabase]);
             // 🆕 V16.0: detect the memory columns and move words that only have the old level into the system
             useEffect(() => {
                 if (!supabase) return;
@@ -2455,7 +2450,9 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const [mySentenceWords, setMySentenceWords] = useState([]);
             const [mySentenceWord, setMySentenceWord] = useState(null);
             const [aboutMe, setAboutMe] = useState(() => localStorage.getItem('about_me') || '');
-            const [keyWordPool, setKeyWordPool] = useState(null); // 🆕 V17.04: words for 🔑 Key Word
+            const [showKeyWord, setShowKeyWord] = useState(false); // 🆕 V17.05: 🔑 Key Word (Cambridge C1 bank)
+            const [mainView, setMainView] = useState('vocab'); // 🆕 V17.05: vocab | c1 | mistakes
+            const [c1State, setC1State] = useState('checking'); // 🆕 V17.05: is the c1_items table there?
             const [translationWords, setTranslationWords] = useState([]);
             const [translationIndex, setTranslationIndex] = useState(0);
             const [translationSpanish, setTranslationSpanish] = useState('');
@@ -2492,7 +2489,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const reviewQueueRef = useRef([]);
             const sessionUndoRef = useRef(null);
             const [showDataMenu, setShowDataMenu] = useState(false);
-            const exerciseOpen = showFlashcards || showTranslation || showLiveModal || showSelection || showGuesswork || showDictation || showWriting || showMySentence || !!keyWordPool;
+            const exerciseOpen = showFlashcards || showTranslation || showLiveModal || showSelection || showGuesswork || showDictation || showWriting || showMySentence || showKeyWord;
             const exerciseWasOpenRef = useRef(false);
             const editWasOpenRef = useRef(false);
             useEffect(() => {
@@ -5897,12 +5894,13 @@ Return ONLY the JSON object.`;
             const getFormattedDate = () => new Date().toISOString().split('T')[0];
 
             // 🆕 V17.03: Supabase returns at most 1,000 rows per request — read every page, then check the total
-            async function fetchAllWords() {
-                const { count, error: cErr } = await supabase.from('vocabulary_v4').select('id', { count: 'exact', head: true }).is('deleted_at', null);
+            async function fetchAllWords(table = 'vocabulary_v4', { withDeleted = false } = {}) {
+                const scope = q => withDeleted ? q : q.is('deleted_at', null);
+                const { count, error: cErr } = await scope(supabase.from(table).select('id', { count: 'exact', head: true }));
                 if (cErr) throw cErr;
                 const all = [];
                 for (let from = 0; ; from += 1000) {
-                    const { data, error } = await supabase.from('vocabulary_v4').select('*').is('deleted_at', null).order('id', { ascending: true }).range(from, from + 999);
+                    const { data, error } = await scope(supabase.from(table).select('*')).order('id', { ascending: true }).range(from, from + 999);
                     if (error) throw error;
                     all.push(...(data || []));
                     if (!data || data.length < 1000) break;
@@ -5910,13 +5908,16 @@ Return ONLY the JSON object.`;
                 if (count != null && all.length !== count) throw new Error(`only ${all.length} of ${count} words were read — try again`);
                 return all;
             }
+            // 🆕 V17.05: one file with every table (vocabulary + C1 bank; My mistakes will join it)
             async function exportJsonBackup() {
                 try {
-                    const data = await fetchAllWords();
+                    const tables = { vocabulary_v4: await fetchAllWords() };
+                    if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.05', tables };
                     const link = document.createElement("a");
-                    link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+                    link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
-                    alert(`✅ Backup saved: ${data.length.toLocaleString()} words (all of them).`);
+                    alert(`✅ Backup saved:\n• ${tables.vocabulary_v4.length.toLocaleString()} words (all of them)` + (tables.c1_items ? `\n• ${tables.c1_items.length.toLocaleString()} C1 bank questions` : ''));
                 } catch (e) { alert('❌ Backup failed: ' + (e.message || e)); }
             }
 
@@ -5944,8 +5945,17 @@ Return ONLY the JSON object.`;
                         let parsedData;
                         
                         // Parse file
+                        let c1Rows = null; // 🆕 V17.05
                         if (file.name.endsWith('.json')) {
                             parsedData = JSON.parse(evt.target.result);
+                            // 🆕 V17.05: new backups hold several tables; old ones are just the word list
+                            if (parsedData && !Array.isArray(parsedData) && parsedData.tables) {
+                                c1Rows = parsedData.tables.c1_items || null;
+                                parsedData = parsedData.tables.vocabulary_v4 || [];
+                            } else if (parsedData && !Array.isArray(parsedData) && parsedData.items) {
+                                alert('This file holds C1 bank questions. Import it from 🎓 C1 Bank → 📥 Import questions.');
+                                return;
+                            }
                         } else {
                             const lines = evt.target.result.split("\n").filter(l => l.trim());
                             const sep = lines[0].includes(';') ? ';' : ',';
@@ -6047,10 +6057,35 @@ Return ONLY the JSON object.`;
                             });
                         }
                         
-                        const { error } = await supabase.from('vocabulary_v4').upsert(finalUpload);
-                        if (error) throw error;
-                        
-                        alert("✅ Sync Complete!");
+                        // 🆕 V17.05: keep every other column the table has (memory, frequency, origin, checks…).
+                        // Before, a restore silently dropped them.
+                        const { data: sample } = await supabase.from('vocabulary_v4').select('*').limit(1);
+                        const columns = sample && sample[0] ? Object.keys(sample[0]) : [];
+                        const numeric = new Set(['rec_stability', 'prod_stability', 'lapses', 'spontaneous_count', 'talk_count']);
+                        const sourceRows = parsedData.filter(d => d.vocabulary);
+                        finalUpload.forEach((rec, i) => {
+                            const d = sourceRows[i];
+                            for (const col of columns) {
+                                if (col in rec || !(col in d)) continue;
+                                let v = d[col];
+                                if (v === '' || v === 'null' || v === 'undefined') v = null;
+                                if (v !== null && numeric.has(col)) { const n = Number(v); v = isNaN(n) ? null : n; }
+                                rec[col] = v;
+                            }
+                        });
+                        for (let i = 0; i < finalUpload.length; i += 500) {
+                            const { error } = await supabase.from('vocabulary_v4').upsert(finalUpload.slice(i, i + 500));
+                            if (error) throw error;
+                        }
+                        let c1Msg = '';
+                        if (c1Rows && c1Rows.length) {
+                            if (c1State !== 'ready') c1Msg = `\n⚠ ${c1Rows.length} C1 bank questions were not restored: create the C1 bank table first (🎓 C1 Bank shows the SQL), then import again.`;
+                            else {
+                                const r = await importC1Rows(supabase, itemsFromFile(c1Rows));
+                                c1Msg = `\n• ${r.added.toLocaleString()} C1 bank questions restored${r.skipped ? ` (${r.skipped} were already there)` : ''}`;
+                            }
+                        }
+                        alert(`✅ Sync Complete!\n• ${finalUpload.length.toLocaleString()} words` + c1Msg);
                         setWords([]);
                         fetchWords(0, true);
                     } catch (err) { 
@@ -7881,11 +7916,12 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             </button>
                         </div>
 
-                        <div className="max-w-[1850px] mx-auto flex flex-col gap-4">
+                        <div className={`max-w-[1850px] mx-auto flex flex-col gap-4 eb-hdr ${mainView !== 'vocab' ? 'eb-alt' : ''}`}>
+                            <style>{`.eb-hdr.eb-alt > :nth-child(n+3) { display: none !important; }`}</style>
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.04</span>
+                                        English Booster <span className="version-text">v17.05</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -8095,7 +8131,24 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                         </div>
                     </header>
 
-                    <main className="w-full mx-auto px-6 flex-1 overflow-hidden py-6">
+                    <main className="w-full mx-auto px-3 sm:px-6 flex-1 overflow-hidden py-4 sm:py-6 flex flex-col gap-3">
+                        {/* 🆕 V17.05: three separate bases */}
+                        <div className="flex gap-1 p-1 rounded-2xl bg-slate-900/80 border border-white/10 self-center max-w-full overflow-x-auto shrink-0">
+                            {[['vocab', '📚', 'My vocabulary'], ['c1', '🎓', 'C1 Bank'], ['mistakes', '🩹', 'My mistakes']].map(([k, ic, label]) => (
+                                <button key={k} onClick={() => setMainView(k)}
+                                    className={`px-3 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-black whitespace-nowrap transition-colors ${mainView === k ? 'bg-teal-600 text-white' : 'text-slate-300 hover:bg-white/5'}`}>{ic} {label}</button>
+                            ))}
+                        </div>
+                        {mainView === 'c1' ? (
+                            <div className="flex-1 min-h-0"><C1Bank supabase={supabase} state={c1State} onPractise={() => setShowKeyWord(true)} /></div>
+                        ) : mainView === 'mistakes' ? (
+                            <div className="glass-card rounded-2xl p-6 max-w-2xl mx-auto text-center space-y-2">
+                                <div className="text-5xl">🩹</div>
+                                <h2 className="text-xl font-black text-white">My mistakes — next version</h2>
+                                <p className="text-sm text-slate-300">Here you'll see the grammar, prepositions and collocations you get wrong in the exercises, with how many times, and you'll practise them until they're fixed.</p>
+                            </div>
+                        ) : (
+                        <div className="flex-1 min-h-0">
 
                         <div onScroll={(e) => {if(e.target.scrollHeight - e.target.scrollTop <= e.target.clientHeight + 100 && hasMore && !loading) fetchWords(page)}} className="glass-card rounded-2xl h-full overflow-y-auto custom-scroll shadow-2xl">
                             <table className="desktop-table w-full text-left border-collapse">
@@ -8284,6 +8337,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                 ))}
                             </div>
                         </div>
+                        </div>
+                        )}
                     </main>
 
                     {showSettings && (
@@ -8644,6 +8699,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     <button onClick={() => setShowExercisesModal(false)} className="text-slate-400 hover:text-white text-3xl">&times;</button>
                                 </div>
                                 
+                                <h3 className="text-sm font-black uppercase tracking-widest text-slate-300 mb-3">📚 With my vocabulary</h3>
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                     {/* Flashcards */}
                                     <button
@@ -8705,21 +8761,6 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         <p className="text-sm text-white/80">Write sentences using vocabulary words. AI evaluates your guesswork.</p>
                                     </button>
                                     
-                                    {/* 🆕 V17.04: Key Word */}
-                                    <button
-                                        onClick={() => {
-                                            setShowExercisesModal(false);
-                                            loadKeyWord();
-                                        }}
-                                        className="group relative overflow-hidden bg-amber-600 hover:bg-amber-500 p-6 rounded-2xl text-left transition-all hover:scale-105 hover:shadow-2xl"
-                                    >
-                                        <div className="flex items-center gap-4 mb-3">
-                                            <span className="text-4xl">🔑</span>
-                                            <h3 className="text-xl font-black text-white uppercase">Key Word</h3>
-                                        </div>
-                                        <p className="text-sm text-white/80">C1 Part 4 · Key word transformations, exactly as in the exam, built from your words. Uses the current list filters.</p>
-                                    </button>
-
                                     {/* 🆕 V17.02: My Sentence */}
                                     <button
                                         onClick={() => {
@@ -8764,6 +8805,21 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         </div>
                                         <p className="text-sm text-white/80">Write a paragraph using given vocabulary. AI evaluates grammar, spelling and style.</p>
                                     </button>
+                                </div>
+                                {/* 🆕 V17.05: Cambridge C1 — its own question bank, separate from the vocabulary list */}
+                                <h3 className="text-sm font-black uppercase tracking-widest text-slate-300 mt-8 mb-3">🎓 Cambridge C1 · Reading &amp; Use of English</h3>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    {C1_PARTS.map(p => (
+                                        <button key={p.part} disabled={!p.ready}
+                                            onClick={() => p.part === 4 && openKeyWord()}
+                                            className={`group relative overflow-hidden p-6 rounded-2xl text-left transition-all ${p.ready ? 'bg-amber-600 hover:bg-amber-500 hover:scale-105 hover:shadow-2xl' : 'bg-slate-800 opacity-60 cursor-not-allowed'}`}>
+                                            <div className="flex items-center gap-4 mb-3">
+                                                <span className="text-4xl">{p.icon}</span>
+                                                <h3 className="text-lg font-black text-white uppercase">Part {p.part} · {p.part === 4 ? 'Key Word' : p.name}</h3>
+                                            </div>
+                                            <p className="text-sm text-white/80">{p.ready ? 'Key word transformations exactly as in the exam: review, your bank, saved ⭐ or new ones written by the AI.' : `${p.name} — coming soon.`}</p>
+                                        </button>
+                                    ))}
                                 </div>
                             </div>
                         </div>
@@ -11894,16 +11950,10 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     )}
 
                     {/* 🆕 V11.31: TRANSLATION EXERCISE MODAL */}
-                    {keyWordPool && (
+                    {showKeyWord && (
                         <div className="fixed inset-0 bg-black/95 z-[100] flex items-start sm:items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
                             <div className="w-full my-2 sm:my-8">
-                                <KeyWord
-                                    words={keyWordPool}
-                                    aiAsk={aiAsk}
-                                    onRecord={recordKeyWord}
-                                    onClose={() => { setKeyWordPool(null); setShowExercisesModal(true); }}
-                                    onEdit={w => { setEditingWord(w); setOriginalEditData({ ...w }); setShowAddModal(true); }}
-                                />
+                                <KeyWord supabase={supabase} aiAsk={aiAsk} onClose={() => setShowKeyWord(false)} />
                             </div>
                         </div>
                     )}

@@ -1,13 +1,53 @@
-// 🆕 V17.04: 🔑 Key Word — Cambridge C1 Advanced, Reading and Use of English Part 4 (key word transformations).
-// Each item's answer contains one of the learner's own words, which is never shown.
-import { buildMatcher, normaliseText } from './vocabEvaluation.js';
+// 🆕 V17.04 → V17.05: 🔑 Key Word — Cambridge C1 Advanced, Reading and Use of English Part 4 (key word transformations).
+// V17.05: Cambridge-only. Questions live in the C1 bank (table c1_items): imported from documents, or written by the AI.
 
 export const RUBRIC = 'For questions 25–30, complete the second sentence so that it has a similar meaning to the first sentence, using the word given. Do not change the word given. You must use between three and six words, including the word given.';
 export const FIRST_NUMBER = 25;
 export const ITEMS = 6;
 
-/** Families that suit Part 4 best (lexical chunks); other words are used only if needed. */
-export const GOOD_FAMILIES = ['Phrasal Verb', 'Idiom', 'Chunk', 'Verb'];
+// The C1 bank, ready for Reading and Use of English Parts 1–4 (only Part 4 has a screen so far)
+export const C1_PARTS = [
+    { part: 1, name: 'Multiple-choice cloze', icon: '🔘', ready: false },
+    { part: 2, name: 'Open cloze', icon: '🕳️', ready: false },
+    { part: 3, name: 'Word formation', icon: '🧬', ready: false },
+    { part: 4, name: 'Key word transformation', icon: '🔑', ready: true }
+];
+
+export const C1_SQL = `-- English Booster V17.05 — Cambridge C1 bank (run once in Supabase → SQL Editor)
+CREATE TABLE IF NOT EXISTS c1_items (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  part smallint NOT NULL,                -- Reading and Use of English part: 1, 2, 3 or 4
+  source text NOT NULL DEFAULT 'ai',     -- 'doc' (imported) or 'ai' (written by the app)
+  ref text,                              -- where it comes from, e.g. 'Test 3 · 27'
+  data jsonb NOT NULL,                   -- the question itself (depends on the part)
+  tags text[],                           -- what it tests: inversion, passive, phrasal verb…
+  saved boolean NOT NULL DEFAULT false,  -- ⭐
+  stability real,                        -- days until it needs reviewing again
+  due timestamptz,
+  lapses integer NOT NULL DEFAULT 0,
+  attempts integer NOT NULL DEFAULT 0,
+  best_marks smallint,
+  last_marks smallint,
+  last_practised timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  deleted_at timestamptz
+);
+ALTER TABLE c1_items ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "c1_items app access" ON c1_items;
+CREATE POLICY "c1_items app access" ON c1_items FOR ALL USING (true) WITH CHECK (true);`;
+
+// V17.05: inversion reference (from Sergi's notes) — used when writing, reviewing and marking items
+export const INVERSION_GUIDE = `INVERSION (C1): auxiliary/modal before the subject, for emphasis or formality. Pattern: expression/adverb + auxiliary/modal + subject + verb.
+- Negative/restrictive adverbs: Never (before) had I met…; Rarely/Seldom have I seen…; Little did she realise…
+- Time: Hardly/Barely/Scarcely had we arrived WHEN…; No sooner had she left THAN…
+- No/not phrases: Under no circumstances should you…; At no time has she…; In no way am I…; On no account/condition are you to…; Not only does he sing, but he also…
+- Only/Not until (inversion in the MAIN clause): Only after she took the photo did she see…; Not until we got home did we see…
+- Conditionals without "if": Should you have any questions…; Were we to visit you…; Had you told me earlier, I would have…
+- So/such: So stunning was the bride that…; Such was the pain that…  Place: On the table was all the treasure…
+- Typical errors: after do/does/did the verb is in the base form (Little did he know, NOT knew); in "Not only… but also" and "Only after…" invert only the clause that needs it.
+- Inversion replaces "if": "If the gym hadn't put up…" and "Had the gym not put up…" are both correct, but never mix them ("If the gym hadn't I put up" is wrong). The subject of the inverted clause is the subject of the original clause.`;
+
+export const TAGS = ['inversion', 'passive', 'reported speech', 'conditional', 'modal', 'comparison', 'phrasal verb', 'idiom', 'collocation', 'gerund/infinitive', 'cleft sentence', 'word form', 'tense'];
 
 function clean(text) {
     return String(text || '').toLowerCase()
@@ -16,117 +56,154 @@ function clean(text) {
         .replace(/\s+/g, ' ').trim();
 }
 
-/** Words as Cambridge counts them: contractions are two words (don't = do not). */
+// 's is a contraction only after these words (it's = it is); after a name it is a possessive (Sarah's = 1 word)
+const S_CONTRACTS = new Set(['it', 'he', 'she', 'that', 'there', 'what', 'who', 'here', 'where', 'how', 'let', 'when', 'why', 'this', 'everyone', 'nobody', 'somebody', 'someone', 'everything', 'nothing', 'something']);
+
+/** Words as Cambridge counts them: contractions are two words (don't = do not), possessives are one. */
 export function countWords(answer) {
-    return clean(answer).split(' ').filter(Boolean)
-        .reduce((n, tok) => n + (/^[a-z]+'(s|t|re|ve|ll|d|m)$/.test(tok) ? 2 : 1), 0);
+    return clean(answer).split(' ').filter(Boolean).reduce((n, tok) => {
+        if (/^[a-z]+n't$/.test(tok) || /^[a-z]+'(re|ve|ll|d|m)$/.test(tok)) return n + 2;
+        const s = tok.match(/^([a-z]+)'s$/);
+        if (s) return n + (S_CONTRACTS.has(s[1]) ? 2 : 1);
+        return n + 1;
+    }, 0);
 }
 
 /** Is the key word present, unchanged (as a whole word)? */
 export function hasKeyWord(answer, key) {
     const k = clean(key);
-    return clean(answer).split(' ').some(tok => tok === k);
+    return !!k && clean(answer).split(' ').some(tok => tok === k);
 }
 
+/** Same answer, ignoring case, punctuation and contracted vs full forms. */
 export function sameAnswer(a, b) {
-    const n = x => clean(x).replace(/\bcannot\b/g, 'can not');
+    const n = x => clean(x)
+        .replace(/\bcan't\b/g, 'can not').replace(/\bcannot\b/g, 'can not').replace(/\bwon't\b/g, 'will not').replace(/\bshan't\b/g, 'shall not')
+        .replace(/([a-z]+)n't\b/g, '$1 not')
+        .replace(/'re\b/g, ' are').replace(/'ve\b/g, ' have').replace(/'ll\b/g, ' will').replace(/'m\b/g, ' am')
+        .replace(/\s+/g, ' ').trim();
     return n(a) === n(b);
 }
 
-/** Does the text contain the learner's item (any form)? */
-export function containsItem(w, text) {
-    const m = buildMatcher(w.vocabulary);
-    if (!m) return false;
-    return m.test(' ' + normaliseText(text) + ' ');
+export function acceptedAnswers(d) {
+    return [d.answer, ...(d.alternatives || [])].filter(Boolean);
 }
 
-export function generatePrompt(w) {
-    return `You are a Cambridge English item writer. Write ONE item for C1 Advanced, Reading and Use of English Part 4 (key word transformation), exactly in the official exam style.
+// ---------------------------------------------------------------------------
+// New questions written by the AI, modelled on real items and checked strictly
 
-THE ANSWER MUST CONTAIN THIS ITEM (any grammatical form): "${w.vocabulary}"${w.family ? ` (${w.family})` : ''}
-${w.context ? `Its meaning, by example: "${w.context}"` : ''}
+function exampleBlock(examples) {
+    return examples.map((d, i) => `Example ${i + 1}:
+${d.first}
+${String(d.key).toUpperCase()}
+${d.before} ______ ${d.after}
+Answer: ${d.answer}${(d.alternatives || []).length ? ` (also: ${d.alternatives.slice(0, 3).join(' / ')})` : ''}`).join('\n\n');
+}
 
-Official format:
-- A first sentence (complete, natural, C1 level).
-- A KEY WORD in capitals, which the candidate must use without changing it. Choose it so that the item tests the target item (usually a word from the target item itself, as in real exam items).
-- A second sentence with a gap, with a similar meaning to the first.
-- The answer fills the gap with BETWEEN THREE AND SIX words, including the key word. Contractions count as two words.
-- Like real items, it should test a lexical chunk AND a grammatical change (e.g. passive, reported speech, comparison, modal, inversion, tense change, word order), and the answer is split into TWO parts, one mark each.
+export function generatePrompt(examples, focusTag, avoidKeys = []) {
+    return `You are a Cambridge English item writer for C1 Advanced, Reading and Use of English Part 4 (key word transformation). Write ONE new item exactly in the official style, as rigorous as these real-style items:
 
-Rules:
-- The key word must NOT appear in the first sentence.
-- The target item must NOT appear in the first sentence; paraphrase its meaning there.
-- The text before + answer + text after must form a correct sentence.
-- Give every other answer a Cambridge examiner would accept in "alternatives".
+${exampleBlock(examples)}
 
+OFFICIAL RULES (all must hold):
+- First sentence: complete, natural, C1 level.
+- KEY WORD: one word in capitals; it must NOT appear in the first sentence, and the candidate must use it unchanged.
+- Second sentence: has a SIMILAR MEANING to the first and keeps ALL its information (nothing added, nothing lost). Text before + gap + text after must form one correct sentence.
+- The gap takes BETWEEN THREE AND SIX words including the key word (contractions count as two words).
+- The item tests TWO things at once: a grammatical change (e.g. inversion, passive, reported speech, conditional, modal, comparison, cleft sentence, gerund/infinitive) AND a lexical chunk (phrasal verb, idiom, collocation, dependent preposition). The answer splits into TWO parts worth one mark each.
+- There must be ONE clear answer (list only true variants in "alternatives").
+- The words just before and after the gap must not be repeated inside the answer.
+${focusTag ? `- Focus this item on: ${focusTag}.\n` : ''}${focusTag === 'inversion' ? `\n${INVERSION_GUIDE}\n` : ''}${avoidKeys.length ? `- Do not use these key words: ${avoidKeys.join(', ')}.\n` : ''}
 Reply ONLY with JSON:
-{"first": "...", "key": "PUT", "before": "text before the gap", "after": "text after the gap", "answer": "put up with", "parts": ["first part (1 mark)", "second part (1 mark)"], "alternatives": ["..."], "explanation": "one short sentence on what is tested"}`;
+{"first": "...", "key": "WORD", "before": "...", "after": "...", "answer": "...", "alternatives": ["..."], "parts": ["part 1", "part 2"], "explanation": "what is tested, in one short sentence", "tags": ["one or two of: ${TAGS.join(', ')}"]}`;
 }
 
-/** Code checks on a generated item. Returns an error string, or null when it is valid. */
-export function checkItem(w, it) {
-    if (!it || !it.first || !it.key || !it.answer) return 'incomplete item';
-    const key = String(it.key).trim();
-    if (/\s/.test(key)) return 'key word must be one word';
-    if (!hasKeyWord(it.answer, key)) return 'answer lacks the key word';
-    const n = countWords(it.answer);
-    if (n < 3 || n > 6) return `answer has ${n} words`;
-    if (clean(it.first).split(' ').includes(clean(key))) return 'key word appears in the first sentence';
-    if (!containsItem(w, it.answer)) return 'answer lacks the target item';
-    if (containsItem(w, it.first)) return 'target item appears in the first sentence';
-    if (!String(it.before || '').trim() && !String(it.after || '').trim()) return 'no second sentence';
-    if (!Array.isArray(it.parts) || it.parts.length !== 2) return 'answer not split in two parts';
+/** Code checks on any item (generated or imported). Returns an error string, or null when it is valid. */
+export function checkItem(d) {
+    if (!d || !d.first || !d.key || !d.answer) return 'incomplete item';
+    const key = String(d.key).trim();
+    if (!/^[A-Za-z]+$/.test(key)) return 'the key word must be one plain word';
+    if (clean(d.first).split(' ').includes(clean(key))) return 'the key word appears in the first sentence';
+    const before = String(d.before || '').trim(), after = String(d.after || '').trim();
+    if (!before && !after) return 'no second sentence around the gap';
+    for (const a of acceptedAnswers(d)) {
+        if (!hasKeyWord(a, key)) return `answer "${a}" lacks the key word`;
+        const n = countWords(a);
+        if (n < 3 || n > 6) return `answer "${a}" has ${n} words`;
+    }
+    // the gap must not repeat its neighbours (e.g. "... the expiry date is checked | is checked")
+    const aw = clean(d.answer).split(' '), bw = clean(before).split(' ').filter(Boolean), fw = clean(after).split(' ').filter(Boolean);
+    if (fw.length && aw[aw.length - 1] === fw[0]) return 'the answer repeats the word after the gap';
+    if (bw.length && aw[0] === bw[bw.length - 1]) return 'the answer repeats the word before the gap';
     return null;
 }
 
-export function solvePrompt(it) {
+export function solvePrompt(d) {
     return `Solve this Cambridge C1 Advanced key word transformation. Use between three and six words, including the word given, which you must not change.
 
-${it.first}
-${String(it.key).toUpperCase()}
-${it.before} ______ ${it.after}
+${d.first}
+${String(d.key).toUpperCase()}
+${d.before} ______ ${d.after}
 
 Reply ONLY with JSON: {"answer": "the words that fill the gap"}`;
 }
 
-/** The blind solution must lead to the learner's item (or match an accepted answer). */
-export function solvedAsIntended(w, it, solved) {
-    const a = String((solved && solved.answer) || '');
-    if (!a) return false;
-    if ([it.answer, ...(it.alternatives || [])].some(x => sameAnswer(x, a))) return true;
-    return containsItem(w, a) && hasKeyWord(a, it.key) && countWords(a) <= 6;
+export function reviewPrompt(d, solved) {
+    return `You are a senior Cambridge English editor checking a C1 Advanced Part 4 (key word transformation) item before it is used. Be strict, as in the real exam.
+
+${d.first}
+${String(d.key).toUpperCase()}
+${d.before} ______ ${d.after}
+Intended answer: ${d.answer}${(d.alternatives || []).length ? ` (also: ${d.alternatives.join(' / ')})` : ''}
+An independent solver wrote: "${solved || '—'}"
+
+Check, like an examiner would (compare both sentences, cross out what is repeated, identify the word type of the key word and the tenses):
+1. Do both sentences mean the same, with NO information lost or added?
+2. Is the completed second sentence fully grammatical and natural?
+3. Is there one clear answer? (If the solver's answer is also correct, it must be in the accepted answers.)
+4. Does it test two things (a grammatical change and a lexical chunk), at C1 level, not trivial?
+5. Is every accepted answer 3–6 words including the key word, with the key word unchanged?
+6. If it uses inversion, is it exactly right?
+${INVERSION_GUIDE}
+
+Reply ONLY with JSON: {"ok": true|false, "problems": ["..."], "add_alternatives": ["other correct answers to accept, if any"]}`;
 }
 
+// ---------------------------------------------------------------------------
+// Marking
+
 /** Marking rules that need no AI. Returns a result, or null when the AI must judge. */
-export function markByRules(it, answer) {
+export function markByRules(d, answer) {
     const a = String(answer || '').trim();
-    if (!a) return { marks: 0, parts: [], note: 'No answer.' };
-    if (!hasKeyWord(a, it.key)) return { marks: 0, parts: [], note: `The key word ${String(it.key).toUpperCase()} must be used, unchanged. That scores 0.` };
+    if (!a) return { marks: 0, parts: [], note: 'No answer: 0 marks.' };
+    if (!hasKeyWord(a, d.key)) return { marks: 0, parts: [], note: `The key word ${String(d.key).toUpperCase()} isn't in your answer, or it was changed. In the exam that scores 0.` };
     const n = countWords(a);
     if (n > 6) return { marks: 0, parts: [], note: `That's ${n} words (contractions count as two). More than six words scores 0.` };
     if (n < 3) return { marks: 0, parts: [], note: `That's ${n} word${n === 1 ? '' : 's'}. You need between three and six.` };
-    if ([it.answer, ...(it.alternatives || [])].some(x => sameAnswer(x, a))) {
-        return { marks: 2, parts: (it.parts || []).map(p => ({ part: p, ok: true })), note: 'Exactly right.' };
+    if (acceptedAnswers(d).some(x => sameAnswer(x, a))) {
+        return { marks: 2, parts: [], note: 'Exactly right: it matches the answer key.' };
     }
     return null;
 }
 
-export function markPrompt(it, answer) {
+export function markPrompt(d, answer) {
     return `You are a Cambridge C1 Advanced examiner marking Reading and Use of English Part 4, with the official mark scheme rules.
 
 ITEM:
-${it.first}
-${String(it.key).toUpperCase()}
-${it.before} ______ ${it.after}
+${d.first}
+${String(d.key).toUpperCase()}
+${d.before} ______ ${d.after}
 
-MARK SCHEME: "${it.answer}" — part 1: "${it.parts[0]}" (1 mark), part 2: "${it.parts[1]}" (1 mark).
-Also accepted: ${(it.alternatives || []).map(x => `"${x}"`).join(', ') || 'none listed'}.
+ANSWER KEY: "${d.answer}"${(d.alternatives || []).length ? `; also accepted: ${d.alternatives.map(x => `"${x}"`).join(', ')}` : ''}${d.key_answer ? ` (key as printed: ${d.key_answer})` : ''}
+${Array.isArray(d.parts) && d.parts.length === 2 ? `Mark scheme parts: "${d.parts[0]}" (1 mark) + "${d.parts[1]}" (1 mark).` : 'Split the key into the TWO parts a Cambridge mark scheme would use (1 mark each).'}
 
 CANDIDATE'S ANSWER: "${answer}"
 
-Official rules: award 1 mark for each part that is correct. Spelling must be correct. The completed second sentence must be grammatical and keep the meaning of the first sentence. Accept other answers ONLY if they are fully correct and natural, as a Cambridge examiner would.
+${INVERSION_GUIDE}
 
-Reply ONLY with JSON: {"marks": 0|1|2, "parts": [{"part": "first part of the model answer", "ok": true|false, "note": "max 15 words"}, {"part": "...", "ok": true|false, "note": "..."}], "note": "one short sentence for the candidate"}`;
+Official rules: 1 mark for each part that is right. Spelling must be correct. The completed sentence must be grammatical and keep the meaning of the first sentence. Accept answers outside the key ONLY if they are fully correct and natural. Be as strict as Cambridge.
+
+Reply ONLY with JSON: {"marks": 0|1|2, "parts": [{"part": "part 1 of the key", "ok": true|false, "note": "max 15 words"}, {"part": "part 2 of the key", "ok": true|false, "note": "max 15 words"}], "note": "one short sentence for the candidate"}`;
 }
 
 export function cleanMark(raw) {
@@ -136,9 +213,29 @@ export function cleanMark(raw) {
     return { marks, parts, note: String(raw.note || '') };
 }
 
-/** Memory evidence: 2/2 success, 1/2 weaker success, 0 failure (it is recall: the item comes from its meaning). */
-export function evidenceForMarks(marks) {
-    if (marks >= 2) return { success: true, weight: 1 };
-    if (marks === 1) return { success: true, weight: 0.5 };
-    return { success: false, weight: 1 };
+// ---------------------------------------------------------------------------
+// Spaced review of the questions themselves
+
+const DAY = 86400000;
+/** New memory of an item after a result (0, 1 or 2 marks). */
+export function itemAfterResult(row, marks, now = Date.now()) {
+    const s = Number(row.stability) || 0;
+    let next;
+    if (marks >= 2) next = s ? Math.min(180, s * 2.5) : 4;
+    else if (marks === 1) next = Math.max(1, s ? s * 1.2 : 2);
+    else next = 1;
+    return {
+        stability: Math.round(next * 10) / 10,
+        due: new Date(now + next * DAY).toISOString(),
+        lapses: (row.lapses || 0) + (marks === 0 && s ? 1 : 0),
+        attempts: (row.attempts || 0) + 1,
+        best_marks: Math.max(row.best_marks ?? 0, marks),
+        last_marks: marks,
+        last_practised: new Date(now).toISOString()
+    };
+}
+export function whenText(iso) {
+    if (!iso) return '';
+    const days = Math.round((new Date(iso).getTime() - Date.now()) / DAY);
+    return days <= 0 ? 'today' : days === 1 ? 'tomorrow' : `in ${days} days`;
 }

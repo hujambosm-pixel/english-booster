@@ -1,6 +1,6 @@
 // 🆕 V17.02: 💬 My Sentence — answer a personal question with your own sentence using the target item
 import React, { useState, useEffect, useRef } from 'react';
-import { situationPrompt, meaningPrompt, judgeSentencePrompt, cleanJudgement, leaksMeaning, answerUsesItem, evidenceFor, synonymList } from './mySentence.js';
+import { situationPrompt, leakReviewPrompt, meaningPrompt, judgeSentencePrompt, cleanJudgement, leaksMeaning, answerUsesItem, evidenceFor, synonymList } from './mySentence.js';
 
 const VERDICT = {
     correct: { icon: '✅', label: 'Used correctly · sounds natural', cls: 'border-green-500/50 bg-green-900/20 text-green-200' },
@@ -26,6 +26,7 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
     const [wrongChange, setWrongChange] = useState('');
     const recRef = useRef(null);
     const qTokenRef = useRef(0);
+    const meaningRef = useRef({ id: null, text: '' });
     const inputRef = useRef(null);
     const w = words[idx];
     const canListen = typeof window !== 'undefined' && !!(window.SpeechRecognition || window.webkitSpeechRecognition);
@@ -37,16 +38,27 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
         const token = ++qTokenRef.current;
         setQLoading(true); setQuestion(''); setWarn('');
         const avoid = synonymList(w).slice(0, 8);
-        let q = '';
+        let q = '', fallback = '';
         try {
-            for (let tryNo = 0; tryNo < 3; tryNo++) {
-                const r = await aiAsk(situationPrompt(w, aboutMe, tryNo ? [...avoid, w.vocabulary] : avoid));
-                q = String((r && r.question) || '').trim();
-                const leak = q && leaksMeaning(q, w);
-                if (q && !leak) break;
-                if (leak) console.log('[My Sentence] question leaks "' + leak + '", asking again:', q);
+            // V17.05: the meaning is fetched first so the question can't use its words
+            if (meaningRef.current.id !== w.id) {
+                const m = await aiAsk(meaningPrompt(w)).catch(() => null);
+                meaningRef.current = { id: w.id, text: String((m && m.meaning) || '').trim() };
+            }
+            const meaning = meaningRef.current.text;
+            for (let tryNo = 0; tryNo < 4; tryNo++) {
+                const r = await aiAsk(situationPrompt(w, aboutMe, tryNo ? [...avoid, w.vocabulary] : avoid, meaning));
+                const cand = String((r && r.question) || '').trim();
+                if (!cand) continue;
+                const leak = leaksMeaning(cand, w, meaning);
+                if (leak) { console.log('[My Sentence] question uses "' + leak + '", asking again:', cand); continue; }
+                fallback = fallback || cand;
+                const rev = await aiAsk(leakReviewPrompt(w, cand, meaning)).catch(() => null);
+                if (rev && rev.gives_away === true) { console.log('[My Sentence] the reviewer says it gives the meaning away (' + (rev.words || '') + '):', cand); continue; }
+                q = cand; break;
             }
         } catch (e) { console.warn('[My Sentence] question failed', e); }
+        if (!q && fallback) q = fallback;
         if (token !== qTokenRef.current) return;
         setQuestion(q || '');
         if (!q) setWarn('The AI could not prepare a question. Try 🔄 Another, or skip this word.');
@@ -57,6 +69,7 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
     async function showHint() {
         if (hint) return;
         const syns = synonymList(w);
+        if (meaningRef.current.id === w.id && meaningRef.current.text) { setHint({ synonyms: syns, meaning: meaningRef.current.text, loading: false }); return; }
         setHint({ synonyms: syns, meaning: '', loading: true });
         try {
             const r = await aiAsk(meaningPrompt(w));

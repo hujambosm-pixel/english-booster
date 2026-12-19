@@ -1,80 +1,184 @@
-// 🆕 V17.04: 🔑 Key Word — C1 Advanced Use of English Part 4, built from the learner's own words
+// 🆕 V17.04 → V17.05: 🔑 Key Word — C1 Advanced Use of English Part 4, from the C1 bank (Cambridge only)
 import React, { useState, useEffect, useRef } from 'react';
-import { RUBRIC, FIRST_NUMBER, ITEMS, generatePrompt, checkItem, solvePrompt, solvedAsIntended, markByRules, markPrompt, cleanMark, evidenceForMarks } from './keyWord.js';
+import { RUBRIC, FIRST_NUMBER, ITEMS, generatePrompt, checkItem, solvePrompt, reviewPrompt, sameAnswer, acceptedAnswers, countWords, hasKeyWord,
+    markByRules, markPrompt, cleanMark, itemAfterResult, whenText, TAGS } from './keyWord.js';
 
-export default function KeyWord({ words, aiAsk, onRecord, onClose, onEdit }) {
-    const [items, setItems] = useState([]);       // ready items: { w, it }
+const MODES = [
+    { key: 'review', icon: '🔁', label: 'Review', desc: 'Questions that are due again (the ones you failed come back sooner).' },
+    { key: 'bank', icon: '📘', label: 'Bank', desc: 'Questions from your documents. Ones you haven\'t done come first.' },
+    { key: 'saved', icon: '⭐', label: 'Saved', desc: 'Only the questions you starred.' },
+    { key: 'new', icon: '✨', label: 'New', desc: 'New questions written by the AI, modelled on real ones and checked strictly. They are added to the bank.' }
+];
+const shuffle = a => { const b = [...a]; for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; } return b; };
+const endOfToday = () => { const d = new Date(); d.setHours(23, 59, 59, 999); return d.toISOString(); };
+
+export default function KeyWord({ supabase, aiAsk, onClose }) {
+    const [mode, setMode] = useState(null);
+    const [counts, setCounts] = useState(null);
+    const [rows, setRows] = useState([]);          // c1_items rows for this session
+    const [total, setTotal] = useState(ITEMS);
     const [idx, setIdx] = useState(0);
     const [answer, setAnswer] = useState('');
     const [marking, setMarking] = useState(false);
-    const [result, setResult] = useState(null);   // { marks, parts, note, change }
-    const [scores, setScores] = useState([]);     // { n, w, marks }
+    const [result, setResult] = useState(null);
+    const [scores, setScores] = useState([]);
     const [finished, setFinished] = useState(false);
+    const [genStatus, setGenStatus] = useState('');
     const [noMore, setNoMore] = useState(false);
     const [err, setErr] = useState('');
-    const poolRef = useRef(0);
+    const examplesRef = useRef([]);
     const buildingRef = useRef(false);
     const aliveRef = useRef(true);
     const inputRef = useRef(null);
-    const total = Math.min(ITEMS, words.length);
 
-    useEffect(() => { aliveRef.current = true; fill(); return () => { aliveRef.current = false; }; }, []);
-    // keep one item ready ahead of the current one
-    useEffect(() => { fill(); }, [idx, items.length]);
-    useEffect(() => { if (items[idx] && !result) setTimeout(() => inputRef.current && inputRef.current.focus(), 50); }, [idx, items.length]);
+    useEffect(() => { aliveRef.current = true; loadCounts(); return () => { aliveRef.current = false; }; }, []);
+    useEffect(() => { if (mode === 'new') fillNew(); }, [mode, idx, rows.length]);
+    useEffect(() => { if (rows[idx] && !result) setTimeout(() => inputRef.current && inputRef.current.focus(), 50); }, [idx, rows.length, result]);
 
-    async function buildOne() {
-        while (poolRef.current < words.length) {
-            const w = words[poolRef.current++];
-            for (let tryNo = 0; tryNo < 2; tryNo++) {
-                try {
-                    const it = await aiAsk(generatePrompt(w));
-                    if (it && typeof it.key === 'string') it.key = it.key.trim().toUpperCase();
-                    const bad = checkItem(w, it);
-                    if (bad) { console.log(`[Key Word] "${w.vocabulary}" rejected: ${bad}`, it); continue; }
-                    const solved = await aiAsk(solvePrompt(it));
-                    if (!solvedAsIntended(w, it, solved)) { console.log(`[Key Word] "${w.vocabulary}" ambiguous: solved as`, solved, it); continue; }
-                    return { w, it };
-                } catch (e) { console.warn('[Key Word] generation failed', e); }
-            }
+    const base = () => supabase.from('c1_items').select('*').eq('part', 4).is('deleted_at', null);
+    async function loadCounts() {
+        const head = q => q.then(r => r.count || 0);
+        const c = sel => supabase.from('c1_items').select('id', { count: 'exact', head: true }).eq('part', 4).is('deleted_at', null);
+        const [due, bank, fresh, saved] = await Promise.all([
+            head(c().lte('due', endOfToday())), head(c().eq('source', 'doc')), head(c().eq('source', 'doc').eq('attempts', 0)), head(c().eq('saved', true))
+        ]);
+        if (aliveRef.current) setCounts({ review: due, bank, fresh, saved });
+    }
+
+    async function start(m) {
+        setMode(m); setErr(''); setIdx(0); setScores([]); setFinished(false); setResult(null); setAnswer(''); setNoMore(false);
+        if (m === 'new') {
+            const { data } = await base().eq('source', 'doc').limit(200);
+            examplesRef.current = data || [];
+            setRows([]); setTotal(ITEMS);
+            return;
+        }
+        let q = base();
+        if (m === 'review') q = q.lte('due', endOfToday()).order('due', { ascending: true }).limit(ITEMS);
+        else if (m === 'saved') q = q.eq('saved', true).order('last_practised', { ascending: true, nullsFirst: true }).limit(40);
+        else q = q.eq('source', 'doc').order('attempts', { ascending: true }).limit(60);
+        const { data, error } = await q;
+        if (error) { setErr(error.message); return; }
+        let list = data || [];
+        if (m === 'bank') { const min = list.length ? list[0].attempts : 0; list = [...shuffle(list.filter(r => r.attempts === min)), ...shuffle(list.filter(r => r.attempts !== min))]; }
+        if (m === 'saved') list = shuffle(list);
+        list = list.slice(0, ITEMS);
+        if (!list.length) setErr(m === 'review' ? 'Nothing to review today. Try 📘 Bank or ✨ New.' : m === 'saved' ? 'You haven\'t starred any question yet. Use ⭐ after answering one.' : 'The bank is empty. Import your questions from the 🎓 C1 Bank view.');
+        setRows(list); setTotal(list.length);
+    }
+
+    // ✨ New: write, check, solve blind and review each question before showing it
+    async function buildNew() {
+        const ex = examplesRef.current;
+        const avoid = rows.map(r => r.data.key);
+        for (let tryNo = 0; tryNo < 4; tryNo++) {
+            if (!aliveRef.current) return null;
+            try {
+                setGenStatus(tryNo ? `Rejected a question that wasn't strict enough — writing another (${tryNo + 1}/4)…` : 'Writing a question…');
+                const examples = shuffle(ex).slice(0, 4).map(r => r.data);
+                const focus = Math.random() < 0.6 ? shuffle(TAGS)[0] : '';
+                const d = await aiAsk(generatePrompt(examples, focus, avoid));
+                if (!d) continue;
+                d.key = String(d.key || '').normalize('NFKC').replace(/[^A-Za-z]/g, '').toUpperCase();
+                d.alternatives = (d.alternatives || []).filter(a => a && !sameAnswer(a, d.answer));
+                const bad = checkItem(d);
+                if (bad) { console.log('[Key Word] rejected by the rules:', bad, d); continue; }
+                setGenStatus('Checking it has one clear answer…');
+                const solved = String(((await aiAsk(solvePrompt(d))) || {}).answer || '');
+                const rev = await aiAsk(reviewPrompt(d, solved));
+                if (!rev || rev.ok !== true) { console.log('[Key Word] rejected by the editor:', rev && rev.problems, d); continue; }
+                const extra = (rev.add_alternatives || []).filter(a => a && hasKeyWord(a, d.key) && countWords(a) >= 3 && countWords(a) <= 6 && !acceptedAnswers(d).some(x => sameAnswer(x, a)));
+                d.alternatives = [...d.alternatives, ...extra];
+                if (solved && !acceptedAnswers(d).some(x => sameAnswer(x, solved))) { console.log('[Key Word] the solver found another answer the editor did not accept:', solved, d); continue; }
+                const tags = (Array.isArray(d.tags) ? d.tags : []).filter(t => TAGS.includes(t)).slice(0, 2);
+                const { data: row, error } = await supabase.from('c1_items').insert({ part: 4, source: 'ai', data: { first: d.first, key: d.key, before: d.before || '', after: d.after || '', answer: d.answer, alternatives: d.alternatives, parts: d.parts, explanation: d.explanation || '' }, tags }).select().single();
+                if (error) throw error;
+                return row;
+            } catch (e) { console.warn('[Key Word] generation failed', e); }
         }
         return null;
     }
-    async function fill() {
-        if (buildingRef.current || noMore) return;
-        if (items.length >= total || items.length > idx + 1) return;
+    async function fillNew() {
+        if (buildingRef.current || noMore || rows.length >= ITEMS || rows.length > idx + 1) return;
         buildingRef.current = true;
-        const made = await buildOne();
+        const row = await buildNew();
         buildingRef.current = false;
         if (!aliveRef.current) return;
-        if (made) setItems(prev => prev.length < total ? [...prev, made] : prev);
-        else { setNoMore(true); if (items.length === 0) setErr('The AI could not prepare questions for these words. Try other words (phrasal verbs, idioms and chunks work best).'); }
+        setGenStatus('');
+        if (row) setRows(prev => prev.length < ITEMS ? [...prev, row] : prev);
+        else { setNoMore(true); setTotal(t => Math.min(t, rows.length)); if (!rows.length) setErr('The AI could not write a question strict enough right now. Try again later, or use 📘 Bank.'); }
     }
 
-    const cur = items[idx];
+    const cur = rows[idx];
+    const d = cur && cur.data;
     const number = FIRST_NUMBER + idx;
-    const lastIndex = noMore ? items.length - 1 : total - 1;
+    const lastIndex = (mode === 'new' ? (noMore ? rows.length : ITEMS) : total) - 1;
 
     async function check(given) {
         const text = given !== undefined ? given : answer;
         if (!cur || marking || result) return;
         setMarking(true);
-        let r = markByRules(cur.it, text);
+        let r = markByRules(d, text);
         if (!r) {
-            try { r = cleanMark(await aiAsk(markPrompt(cur.it, text.trim()))); } catch (e) { console.warn('[Key Word] marking failed', e); }
+            try { r = cleanMark(await aiAsk(markPrompt(d, text.trim()))); } catch (e) { console.warn('[Key Word] marking failed', e); }
             if (!r) { setMarking(false); setErr('The AI could not mark your answer. Try again in a moment.'); return; }
         }
         setErr('');
-        const change = await onRecord(cur.w, evidenceForMarks(r.marks), { marks: r.marks });
-        setScores(prev => [...prev, { n: number, w: cur.w, marks: r.marks }]);
-        setResult({ ...r, change: change || '' });
+        const patch = itemAfterResult(cur, r.marks);
+        const { error } = await supabase.from('c1_items').update(patch).eq('id', cur.id);
+        if (error) console.warn('[Key Word] could not save the result', error);
+        setRows(prev => prev.map((x, i) => i === idx ? { ...x, ...patch } : x));
+        setScores(prev => [...prev, { n: number, d, marks: r.marks }]);
+        setResult({ ...r, given: text.trim(), next: whenText(patch.due) });
         setMarking(false);
+    }
+    async function toggleSave() {
+        const v = !cur.saved;
+        setRows(prev => prev.map((x, i) => i === idx ? { ...x, saved: v } : x));
+        await supabase.from('c1_items').update({ saved: v }).eq('id', cur.id);
+    }
+    async function discard() {
+        if (!confirm('Remove this question from the bank? (for questions that are wrong or ambiguous)')) return;
+        await supabase.from('c1_items').update({ deleted_at: new Date().toISOString() }).eq('id', cur.id);
+        setRows(prev => prev.map((x, i) => i === idx ? { ...x, deleted_at: 'now' } : x));
     }
     function next() {
         setAnswer(''); setResult(null); setErr('');
-        if (idx >= lastIndex) setFinished(true);
+        if (idx >= lastIndex) { setFinished(true); loadCounts(); }
         else setIdx(idx + 1);
     }
+
+    // ---------- screens
+    const header = (
+        <div className="flex items-start justify-between gap-3 mb-3">
+            <div>
+                <h2 className="text-2xl sm:text-3xl font-black main-gradient">🔑 Key Word</h2>
+                <p className="text-sm text-slate-300 mt-1">C1 Advanced · Reading and Use of English Part 4{mode && !finished && cur ? ` · Question ${number} of ${FIRST_NUMBER}–${FIRST_NUMBER + Math.max(0, lastIndex)}` : ''}</p>
+            </div>
+            <button onClick={onClose} title="Close" className="text-slate-400 hover:text-white text-3xl leading-none px-1">×</button>
+        </div>
+    );
+
+    if (!mode) return (
+        <div className="w-full max-w-2xl mx-auto">
+            {header}
+            <p className="text-sm text-slate-300 mb-4">Choose what to practise. Each session has 6 questions (25–30), marked like the exam.</p>
+            <div className="grid sm:grid-cols-2 gap-3">
+                {MODES.map(m => {
+                    const n = counts ? (m.key === 'review' ? counts.review : m.key === 'bank' ? counts.bank : m.key === 'saved' ? counts.saved : null) : null;
+                    const disabled = counts && n === 0 && m.key !== 'new' && m.key !== 'bank';
+                    return (
+                        <button key={m.key} onClick={() => start(m.key)} disabled={disabled}
+                            className="text-left p-4 rounded-2xl bg-slate-800/70 border border-white/10 hover:border-teal-400/60 disabled:opacity-40 transition-colors">
+                            <div className="flex items-center gap-2"><span className="text-2xl">{m.icon}</span><span className="font-black text-white text-lg">{m.label}</span>
+                                {n !== null && <span className="ml-auto text-xs font-black px-2 py-0.5 rounded-full bg-teal-600/30 text-teal-200">{m.key === 'bank' && counts ? `${counts.fresh} new · ${n}` : n}</span>}</div>
+                            <div className="text-sm text-slate-300 mt-1">{m.desc}</div>
+                        </button>
+                    );
+                })}
+            </div>
+        </div>
+    );
 
     if (finished) {
         const got = scores.reduce((s, x) => s + x.marks, 0);
@@ -84,49 +188,45 @@ export default function KeyWord({ words, aiAsk, onRecord, onClose, onEdit }) {
                 <h2 className="text-2xl font-black text-white">Part 4 · {got} / {scores.length * 2}</h2>
                 <div className="text-left rounded-2xl bg-slate-800/60 border border-white/10 divide-y divide-white/5">
                     {scores.map(s => (
-                        <div key={s.n} className="px-4 py-2 text-sm flex gap-3"><span className="font-black text-slate-300 w-6">{s.n}</span><span className="flex-1 font-bold text-white">{s.w.vocabulary}</span><span className={s.marks === 2 ? 'text-green-300' : s.marks === 1 ? 'text-yellow-300' : 'text-red-300'}>{s.marks}/2</span></div>
+                        <div key={s.n} className="px-4 py-2 text-sm flex gap-3"><span className="font-black text-slate-300 w-6">{s.n}</span><span className="flex-1 text-white truncate">{s.d.first}</span><span className={s.marks === 2 ? 'text-green-300' : s.marks === 1 ? 'text-yellow-300' : 'text-red-300'}>{s.marks}/2</span></div>
                     ))}
                 </div>
-                <button onClick={onClose} className="w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase">Close</button>
+                <div className="grid grid-cols-2 gap-2">
+                    <button onClick={() => { setMode(null); setFinished(false); }} className="py-4 rounded-2xl bg-slate-700 hover:bg-slate-600 text-white font-black">Another session</button>
+                    <button onClick={onClose} className="py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase">Close</button>
+                </div>
             </div>
         );
     }
 
     return (
         <div className="w-full max-w-2xl mx-auto">
-            <div className="flex items-start justify-between gap-3 mb-3">
-                <div>
-                    <h2 className="text-2xl sm:text-3xl font-black main-gradient">🔑 Key Word</h2>
-                    <p className="text-sm text-slate-300 mt-1">C1 Advanced · Use of English Part 4 · Question {cur ? number : FIRST_NUMBER + idx} of {FIRST_NUMBER}–{FIRST_NUMBER + total - 1}</p>
-                </div>
-                <button onClick={onClose} title="Close" className="text-slate-400 hover:text-white text-3xl leading-none px-1">×</button>
-            </div>
+            {header}
             <p className="text-sm text-slate-300 mb-4 leading-snug">{RUBRIC}</p>
-
             {!cur ? (
                 <div className="p-8 rounded-3xl bg-slate-900 border border-white/10 text-center text-slate-300">
-                    {err ? <><p className="text-orange-300">{err}</p><button onClick={onClose} className="mt-4 px-6 py-3 rounded-xl bg-slate-700 text-white font-bold">Close</button></>
-                        : <span className="animate-pulse">Preparing question {FIRST_NUMBER + idx}… (writing it and checking it has one clear answer)</span>}
+                    {err ? <><p className="text-orange-300">{err}</p><button onClick={() => setMode(null)} className="mt-4 px-6 py-3 rounded-xl bg-slate-700 text-white font-bold">← Back</button></>
+                        : <span className="animate-pulse">{genStatus || 'Loading…'}</span>}
                 </div>
             ) : (
                 <>
-                    <div className="rounded-3xl p-5 sm:p-7 bg-white text-slate-900 shadow-2xl">
+                    <div className="rounded-3xl p-5 sm:p-7 bg-white text-slate-900 shadow-2xl relative">
                         <div className="flex gap-3">
                             <span className="font-black text-lg">{number}</span>
                             <div className="flex-1 space-y-4 text-lg leading-relaxed">
-                                <p>{cur.it.first}</p>
-                                <p className="text-center font-black tracking-wide text-xl">{cur.it.key}</p>
-                                <p>{cur.it.before} <span className="inline-block min-w-[7rem] border-b-2 border-dotted border-slate-500 px-1 font-bold text-indigo-700">{result ? answer.trim() || '—' : answer.trim() ? answer.trim() : '\u00a0'}</span> {cur.it.after}</p>
+                                <p>{d.first}</p>
+                                <p className="text-center font-black tracking-wide text-xl">{String(d.key).toUpperCase()}</p>
+                                <p>{d.before} <span className="inline-block min-w-[7rem] border-b-2 border-dotted border-slate-500 px-1 font-bold text-indigo-700">{(result ? result.given : answer.trim()) || '\u00a0'}</span> {d.after}</p>
                             </div>
                         </div>
+                        <span className="absolute top-3 right-4 text-[11px] text-slate-400">{cur.source === 'doc' ? `📘 ${cur.ref || ''}` : '✨ AI'}</span>
                     </div>
 
                     {!result && (
                         <>
                             <input ref={inputRef} value={answer} onChange={e => setAnswer(e.target.value)}
                                 onKeyDown={e => { if (e.key === 'Enter' && answer.trim()) { e.preventDefault(); check(); } }}
-                                autoCapitalize="none" autoCorrect="off" spellCheck={false}
-                                placeholder="Write the missing words"
+                                autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="Write the missing words"
                                 className="w-full mt-4 p-4 rounded-2xl bg-slate-900 border border-white/10 text-white text-lg focus:border-teal-400 outline-none" />
                             {err && <p className="text-sm text-orange-300 mt-2">{err}</p>}
                             <div className="grid grid-cols-2 gap-2 mt-3">
@@ -140,22 +240,25 @@ export default function KeyWord({ words, aiAsk, onRecord, onClose, onEdit }) {
                         <div className="space-y-3 mt-4">
                             <div className={`p-4 rounded-2xl border ${result.marks === 2 ? 'border-green-500/50 bg-green-900/20 text-green-100' : result.marks === 1 ? 'border-yellow-500/50 bg-yellow-900/20 text-yellow-100' : 'border-red-500/50 bg-red-900/20 text-red-100'}`}>
                                 <div className="font-black text-lg">{result.marks}/2 marks</div>
-                                {result.parts.length > 0 && result.parts.map((p, k) => (
-                                    <div key={k} className="text-sm mt-1">{p.ok ? '✔' : '✘'} <b>{p.part}</b>{p.note ? ` — ${p.note}` : ''}</div>
-                                ))}
+                                {result.parts.map((p, k) => <div key={k} className="text-sm mt-1">{p.ok ? '✔' : '✘'} <b>{p.part}</b>{p.note ? ` — ${p.note}` : ''}</div>)}
                                 {result.note && <div className="text-sm mt-1">{result.note}</div>}
                             </div>
-                            <div className="p-4 rounded-2xl bg-slate-800/70 border border-white/10 text-sm space-y-1.5">
-                                <div className="text-teal-200">✅ <b>Answer:</b> {cur.it.answer} <span className="text-slate-400">({cur.it.parts[0]} | {cur.it.parts[1]})</span></div>
-                                {(cur.it.alternatives || []).length > 0 && <div className="text-slate-300">Also accepted: {cur.it.alternatives.join(' · ')}</div>}
-                                {cur.it.explanation && <div className="text-slate-300">💡 {cur.it.explanation}</div>}
-                                <div className="text-slate-300 flex items-center gap-2 flex-wrap">🎯 Your word: <b className="text-white">{cur.w.vocabulary}</b>
-                                    {onEdit && <button onClick={() => onEdit(cur.w)} title="Edit this word" className="px-2 py-0.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-xs">✏️</button>}</div>
-                                {result.change && <div className="text-xs font-bold text-teal-200">{result.change}</div>}
+                            <div className="p-4 rounded-2xl bg-slate-800/70 border border-white/10 text-sm space-y-2">
+                                <div className="text-white">✅ {d.before} <b className="text-teal-300 underline decoration-dotted">{d.answer}</b> {d.after}</div>
+                                {d.key_answer && d.key_answer !== d.answer && <div className="text-slate-300">📄 Answer key: <b>{d.key_answer}</b></div>}
+                                {(d.alternatives || []).length > 0 && <div className="text-slate-300">Also accepted: {d.alternatives.join(' · ')}</div>}
+                                {d.explanation && <div className="text-slate-300">💡 {d.explanation}</div>}
+                                {(cur.tags || []).length > 0 && <div className="text-xs text-slate-400">Tests: {cur.tags.join(', ')}</div>}
+                                <div className="text-xs font-bold text-teal-200">🔁 Comes back {result.next}</div>
                             </div>
-                            <button autoFocus onClick={next} disabled={idx < lastIndex && !items[idx + 1] && !noMore}
+                            <div className="flex gap-2">
+                                <button onClick={toggleSave} className={`flex-1 py-3 rounded-xl font-black text-sm ${cur.saved ? 'bg-yellow-500 text-slate-900' : 'bg-slate-700 hover:bg-slate-600 text-white'}`}>{cur.saved ? '⭐ Saved' : '☆ Save'}</button>
+                                {!cur.deleted_at ? <button onClick={discard} title="Wrong or ambiguous question? Remove it from the bank" className="px-4 py-3 rounded-xl font-bold text-sm bg-slate-800 hover:bg-red-900/60 text-slate-300">🗑 Bad question</button>
+                                    : <span className="px-4 py-3 text-sm text-slate-400">Removed</span>}
+                            </div>
+                            <button autoFocus onClick={next} disabled={mode === 'new' && idx < lastIndex && !rows[idx + 1] && !noMore}
                                 className="w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-lg disabled:opacity-60">
-                                {idx >= lastIndex ? 'See score ▶' : items[idx + 1] ? 'Next ▶' : 'Preparing next…'}
+                                {idx >= lastIndex ? 'See score ▶' : rows[idx + 1] ? 'Next ▶' : (genStatus || 'Preparing next…')}
                             </button>
                         </div>
                     )}

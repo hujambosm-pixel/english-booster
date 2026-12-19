@@ -20,8 +20,9 @@ const STOP = new Set(('a an the to of in on at for with by from up off out over 
  * Does the question give the item away? Checks the item itself, every stored synonym (as a phrase)
  * and the meaning words of single-word synonyms. Returns the offending phrase, or null.
  */
-export function leaksMeaning(question, w) {
+export function leaksMeaning(question, w, meaning = '') {
     const q = ' ' + normaliseText(question) + ' ';
+    for (const tok of meaningWords(meaning)) if (new RegExp(`\\s${tok}\\s`).test(q)) return tok;
     const target = buildMatcher(w.vocabulary);
     if (target && target.test(q)) return w.vocabulary;
     for (const syn of synonymList(w)) {
@@ -35,7 +36,23 @@ export function leaksMeaning(question, w) {
     return null;
 }
 
-export function situationPrompt(w, aboutMe, avoid = []) {
+/** V17.05: content words of the meaning ("little chance of success" → chance, success), to keep them out of the question. */
+export function meaningWords(meaning) {
+    return [...new Set(normaliseText(meaning || '').split(' ').filter(t => t.length > 3 && !STOP.has(t)))].slice(0, 10);
+}
+
+/** V17.05: an AI check of the question itself — does it hand over the meaning? */
+export function leakReviewPrompt(w, question, meaning) {
+    return `A C1 learner must answer this question using the expression "${w.vocabulary}"${meaning ? ` (meaning: ${meaning})` : ''}, WITHOUT the question giving its meaning away.
+
+QUESTION: "${question}"
+
+Does the question define, describe or paraphrase the meaning of "${w.vocabulary}" (for example by using words that together express its meaning), so that someone who didn't know the expression could work out what it means from the question? A situation where the expression fits naturally is fine; describing the meaning is not.
+
+Reply ONLY with JSON: {"gives_away": true|false, "words": "the words that give it away, if any"}`;
+}
+
+export function situationPrompt(w, aboutMe, avoid = [], meaning = '') {
     return `You prepare a speaking/writing task for a C1 (Cambridge Advanced) learner of English.
 
 TARGET ITEM: "${w.vocabulary}"${w.family ? ` (${w.family})` : ''}
@@ -44,8 +61,9 @@ ${aboutMe ? `\nABOUT THE LEARNER (use it to make the question personal; you may 
 Write ONE short question (1–2 sentences, max 30 words) about the learner's real, everyday life, like a Cambridge C1 Speaking question, so that the most natural answer would use the target item.
 
 STRICT RULES:
-- The question must NOT contain the target item, any form of it, any synonym of it, its definition, or any paraphrase or explanation of its meaning.
+- The question must NOT contain the target item, any form of it, any synonym of it, its definition, or any paraphrase or explanation of its meaning.${meaning ? `\n- Its meaning is "${meaning}". Do NOT use these words or words with the same meaning: ${meaningWords(meaning).join(', ')}.` : ''}
 - Set up a situation, not the meaning. Bad (for "hit it off"): "Tell me about someone you got on well with from the first moment." Good: "Think of the first time you met one of your closest friends. How did that first conversation go?"
+- Another bad one (for "a long shot"): "Think of a goal that seemed highly unlikely to succeed." Good: "Tell me about a job or a place you applied for that you really wanted. How confident were you?"
 - Do not mention that there is a target word. No yes/no questions.
 ${avoid.length ? `- Avoid these words completely: ${avoid.join(', ')}.\n` : ''}
 Reply ONLY with JSON: {"question": "..."}`;
