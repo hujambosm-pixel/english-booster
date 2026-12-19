@@ -22,6 +22,24 @@ import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgem
         //   llama-3.3-70b-versatile      → openai/gpt-oss-120b
         //   llama-3.1-8b-instant         → openai/gpt-oss-20b
         //   deepseek-r1-distill-llama-70b → openai/gpt-oss-120b (shut down 2 Oct 2025)
+        // 🆕 V17.12: the "Records" filter, grouped and explained
+        const RECORD_FILTERS = [
+            { value: 'None', label: 'All words', tip: 'No filter: every word in your list.' },
+            { group: 'Missing data', value: 'Synonyms', label: 'No synonyms', tip: 'Words with the synonyms field empty.' },
+            { group: 'Missing data', value: 'Context', label: 'No example sentence', tip: 'Words with no example (context) sentence.' },
+            { group: 'Missing data', value: 'Family', label: 'No family', tip: 'Words without a type (noun, verb, idiom…).' },
+            { group: 'Learning', value: 'Difficulty', label: 'Not practised yet', tip: 'Words with no level yet: you have never practised them.' },
+            { group: 'Word data to check', value: 'ToReview', label: '⚠ Data to check', tip: 'Words whose DATA (synonyms, example, family) the automatic check marked as doubtful, or that you flagged with 🚩 during practice. Not about your English — that is 🩹 My mistakes.' },
+            { group: 'Word data to check', value: 'Malformed', label: '⚠ Malformed (/ or brackets)', tip: 'Entries written with / or ( ), e.g. "make/do". The AI reads them literally, so they need tidying by hand.' },
+            { group: 'Frequency', value: 'UsageReview', label: 'Uncommon or rare', tip: 'Words that are uncommon or rare in real English: worth deciding if they are worth your time.' },
+            { group: 'Frequency', value: 'UsageUncommon', label: 'Uncommon', tip: 'Words marked as uncommon.' },
+            { group: 'Frequency', value: 'UsageRare', label: 'Rare', tip: 'Words marked as rare.' },
+            { group: 'Who wrote the data', value: 'AIFilled', label: '🤖 Filled by AI', tip: 'Synonyms/example written by the app\'s AI (Groq, Gemini or the automatic fill), not yet edited by you.' },
+            { group: 'Who wrote the data', value: 'GroqFilled', label: '· by Groq', tip: 'Filled by Groq. Useful to re-check them with Gemini (better quality, ~20 a day).' },
+            { group: 'Who wrote the data', value: 'GeminiFilled', label: '· by Gemini', tip: 'Filled by Gemini.' },
+            { group: 'Who wrote the data', value: 'ManualEdited', label: '✍️ Edited by you', tip: 'Words you have edited by hand: already curated, no need to reprocess with AI.' },
+            { group: 'Who wrote the data', value: 'UnknownOrigin', label: '❓ Unknown origin', tip: 'Older words with content but no record of who wrote it (you or an AI before the app tracked it).' }
+        ];
         const GROQ_MODEL_LARGE = 'openai/gpt-oss-120b';  // quality-sensitive work
         const GROQ_MODEL_FAST  = 'openai/gpt-oss-20b';   // short, latency-sensitive helpers
 
@@ -3935,6 +3953,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                     else if (emptyFilter === 'Difficulty') query = query.or('difficulty.is.null,difficulty.eq.,difficulty.eq.NULL');
                     // 🆕 V14.81: provenance filters — the Groq one drives the Gemini upgrade path
                     else if (emptyFilter === 'GroqFilled') query = query.eq('ai_source', 'groq');
+                    else if (emptyFilter === 'AIFilled') query = query.in('ai_source', ['groq', 'gemini', 'auto-fill']); // 🆕 V17.12
                     else if (emptyFilter === 'GeminiFilled') query = query.eq('ai_source', 'gemini');
                     // 🆕 V15.02: edited by hand. Distinct from UnknownOrigin, which stays NULL + has content
                     else if (emptyFilter === 'ManualEdited') query = query.eq('ai_source', 'manual');
@@ -4611,6 +4630,7 @@ Return ONLY valid JSON, no explanation.` }],
                     else if (emptyFilter === 'Difficulty') query = query.or('difficulty.is.null,difficulty.eq.,difficulty.eq.NULL');
                     // 🆕 V14.81: provenance filters — the Groq one drives the Gemini upgrade path
                     else if (emptyFilter === 'GroqFilled') query = query.eq('ai_source', 'groq');
+                    else if (emptyFilter === 'AIFilled') query = query.in('ai_source', ['groq', 'gemini', 'auto-fill']); // 🆕 V17.12
                     else if (emptyFilter === 'GeminiFilled') query = query.eq('ai_source', 'gemini');
                     // 🆕 V15.02: edited by hand. Distinct from UnknownOrigin, which stays NULL + has content
                     else if (emptyFilter === 'ManualEdited') query = query.eq('ai_source', 'manual');
@@ -6033,7 +6053,7 @@ Return ONLY the JSON object.`;
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
                     if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.11', tables };
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.12', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
@@ -6353,6 +6373,8 @@ Each entry must contain the "id" plus ONLY the fields you are correcting, with t
 Do not return records that are already correct. Do not return a list of ids without values.
 
 Allowed fields: "synonyms" (comma-separated terms only), "context" (one sentence), "family".
+NEVER return an empty value. If none of the current synonyms pass the test, return 1–3 that DO pass (true drop-in replacements); if no exact synonym exists, leave the record out.
+Read the records below carefully: they are in the JSON array at the end of this message.
 Family must be exactly one of: ${FAMILIES.join(', ')}.
 
 Example of the expected shape:
@@ -6439,7 +6461,7 @@ Output raw JSON only. No markdown fences, no commentary, no explanation before o
                             continue;
                         }
                         const next = String(entry[field] ?? '').trim();
-                        if (!next) { skipped.push({ id, word: current.vocabulary, reason: `empty value for ${field}` }); continue; }
+                        if (!next) { skipped.push({ id, word: current.vocabulary, reason: field === 'synonyms' ? 'the AI proposed deleting ALL synonyms without giving new ones — not applied (ask it for 1–3 correct synonyms)' : `empty value for ${field} — not applied` }); continue; }
 
                         if (field === 'family' && !FAMILIES.includes(next)) {
                             skipped.push({ id, word: current.vocabulary, reason: `family "${next}" is not one of the allowed values` });
@@ -6659,6 +6681,7 @@ Output raw JSON only. No markdown fences, no commentary, no explanation before o
                     else if (emptyFilter === 'Family') query = query.or('family.is.null,family.eq.');
                     else if (emptyFilter === 'Difficulty') query = query.or('difficulty.is.null,difficulty.eq.,difficulty.eq.NULL');
                     else if (emptyFilter === 'GroqFilled') query = query.eq('ai_source', 'groq');
+                    else if (emptyFilter === 'AIFilled') query = query.in('ai_source', ['groq', 'gemini', 'auto-fill']); // 🆕 V17.12
                     else if (emptyFilter === 'GeminiFilled') query = query.eq('ai_source', 'gemini');
                     // 🆕 V15.02: edited by hand. Distinct from UnknownOrigin, which stays NULL + has content
                     else if (emptyFilter === 'ManualEdited') query = query.eq('ai_source', 'manual');
@@ -8067,7 +8090,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.11</span>
+                                        English Booster <span className="version-text">v17.12</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -8197,59 +8220,40 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                 </button>
                                 
                                 {/* Other filters */}
-                                <select value={emptyFilter} onChange={e => setEmptyFilter(e.target.value)} className="p-2 lg:p-2.5 rounded-xl text-xs font-bold uppercase bg-slate-800 text-red-400 flex-1 min-w-[85px] sm:flex-initial">
-                                    <option value="None">Records</option>
-                                    <option value="Synonyms">No Synonyms</option><option value="Context">No Context</option>
-                                    <option value="Family">No Family</option>
-                                    <option value="Difficulty">No Difficulty</option>
-                                    {/* 🆕 V14.81: provenance — 'Filled with Groq' is the Gemini upgrade path */}
-                                    <option value="GroqFilled">⚡ Filled with Groq</option>
-                                    <option value="GeminiFilled">✨ Filled with Gemini</option>
-                                    {/* 🆕 V14.84: not "filled manually" — this covers both records you
-                                        edited yourself and everything that predates provenance tracking,
-                                        and the two cannot be told apart. */}
-                                    <option
-                                        value="UnknownOrigin"
-                                        title="Records that have content but no recorded model: either you wrote or edited them yourself, or they already existed before provenance tracking was added in V14.81. The two cannot be distinguished."
-                                    >❓ Unknown origin</option>
-                                    {/* 🆕 V15.02: the point of this one is knowing what NOT to reprocess with AI */}
-                                    <option
-                                        value="ManualEdited"
-                                        title="Records you have edited by hand since V15.02 — already curated, so they do not need reprocessing with AI"
-                                    >✍️ Manual</option>
-                                    {/* 🆕 V14.92: usage classification captured during generation */}
-                                    <option value="UsageReview" title="Uncommon or rare — worth reviewing as a group">🔍 Worth reviewing (frequency)</option>
-                                    <option value="UsageUncommon">· Uncommon</option>
-                                    <option value="UsageRare">· Rare</option>
-                                    {/* 🆕 V14.98: slash or bracket notation — needs manual cleanup */}
-                                    <option
-                                        value="Malformed"
-                                        title="Vocabulary containing / or ( — the AI treats the notation as literal text, so these are skipped by batch fill and need correcting by hand"
-                                    >⚠️ Malformed vocabulary</option>
-                                    <option value="ToReview" title="Words flagged by the data check or by you during practice">⚠ To review</option>
+                                {/* 🆕 V17.12: grouped, with an explanation for every option (also shown as the tooltip of the select) */}
+                                <select value={emptyFilter} onChange={e => setEmptyFilter(e.target.value)}
+                                    title={(RECORD_FILTERS.find(f => f.value === emptyFilter) || RECORD_FILTERS[0]).tip}
+                                    className="p-2 lg:p-2.5 rounded-xl text-xs font-bold uppercase bg-slate-800 text-red-400 flex-1 min-w-[85px] sm:flex-initial">
+                                    {RECORD_FILTERS.filter(f => !f.group).map(f => <option key={f.value} value={f.value} title={f.tip}>{f.label}</option>)}
+                                    {[...new Set(RECORD_FILTERS.filter(f => f.group).map(f => f.group))].map(g => (
+                                        <optgroup key={g} label={g}>
+                                            {RECORD_FILTERS.filter(f => f.group === g).map(f => <option key={f.value} value={f.value} title={f.tip}>{f.label}</option>)}
+                                        </optgroup>
+                                    ))}
                                 </select>
                                 {/* 🆕 V14.96: Export/Import moved out of the filter row to the header corner */}
 
                                 {/* 🆕 V14.78: batch AI fill for the current filtered list
                                     🆕 V14.79: hidden entirely when nothing is pending, rather than shown disabled */}
+                                <select value={familyFilter} onChange={e => setFamilyFilter(e.target.value)} className="p-2 lg:p-2.5 rounded-xl text-xs font-bold uppercase flex-1 min-w-[80px] sm:flex-initial"><option value="All">Family</option>{FAMILIES.map(f => <option key={f} value={f}>{f}</option>)}</select>
+                                <select value={difficultyFilter} onChange={e => setDifficultyFilter(e.target.value)} className="p-2 lg:p-2.5 rounded-xl text-xs font-bold uppercase flex-1 min-w-[100px] sm:flex-initial"><option value="All">Difficulty</option>{DIFFICULTIES.map(eff => <option key={eff} value={eff}>{eff}</option>)}</select>
                                 {(
                                     <div className="relative flex items-center gap-2 flex-1 sm:flex-initial">
                                         {/* 🆕 V17.0: everything about word data in one menu */}
                                         <button
                                             onClick={() => setShowDataMenu(v => !v)}
-                                            title="Word data tools for the words in the current list: fill missing data, see words to review, or check them with an external AI"
+                                            title="Tools for the words in the current list: fill their missing data with the app's AI, or have them checked by an external AI (ChatGPT, Perplexity…)"
                                             className={`p-2 lg:p-2.5 rounded-xl text-xs font-bold uppercase whitespace-nowrap transition-colors ${batchRunning ? 'bg-purple-600/40 text-purple-200 cursor-wait' : 'bg-purple-600/20 text-purple-300 border border-purple-500/40 hover:bg-purple-600/30'}`}
                                         >
-                                            {batchRunning ? '✨ Filling…' : <>🧹 Word data {batchPendingTotal > 0 && <span className="ml-1 px-1.5 rounded-full bg-purple-500/40 text-white">{batchPendingTotal.toLocaleString()}</span>} ▾</>}
+                                            {batchRunning ? '✨ Filling…' : <>🛠 Fill &amp; check data {batchPendingTotal > 0 && <span className="ml-1 px-1.5 rounded-full bg-purple-500/40 text-white" title="Words in this list with missing data">{batchPendingTotal.toLocaleString()}</span>} ▾</>}
                                         </button>
                                         {showDataMenu && (
                                             <>
                                             <div className="fixed inset-0 z-40" onClick={() => setShowDataMenu(false)} />
-                                            <div className="absolute left-0 top-full mt-2 z-50 w-80 max-w-[90vw] rounded-2xl border border-white/10 bg-slate-900 shadow-2xl p-2 space-y-1 normal-case" style={{ animation: 'ebPop .18s ease-out' }}>
+                                            <div className="absolute right-0 sm:left-auto top-full mt-2 z-50 w-80 max-w-[90vw] rounded-2xl border border-white/10 bg-slate-900 shadow-2xl p-2 space-y-1 normal-case" style={{ animation: 'ebPop .18s ease-out' }}>
                                                 {[
                                                     { icon: '✨', label: batchPendingTotal > 0 ? `Fill ${Math.min(BATCH_SIZE, batchPendingTotal)} of ${batchPendingTotal.toLocaleString()} with missing data` : 'Fill missing data', desc: 'In-app AI + dictionary, checked. Only empty fields are filled.', disabled: batchPendingTotal === 0 || batchRunning,
                                                       run: () => { setBatchModelChoice(batchModelChoice || (geminiApiKey.trim() ? 'gemini' : 'groq')); setShowBatchChooser(true); } },
-                                                    { icon: '⚠', label: 'Show words to review', desc: 'Words flagged by the check or by you (🚩). Same as the "To review" filter.', run: () => setEmptyFilter('ToReview') },
                                                     { icon: '🤖', label: `Copy ${Math.min(words.length, REVIEW_EXPORT_LIMIT)} for an external AI`, desc: 'Copies the first words of this list with instructions, to paste into Perplexity or ChatGPT.', disabled: words.length === 0, run: exportForReview },
                                                     { icon: '📥', label: 'Paste the external AI\'s corrections', desc: 'Shows every change before applying it.', run: openReviewImport }
                                                 ].map(item => (
@@ -8263,16 +8267,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             </div>
                                             </>
                                         )}
-                                        {/* 🆕 V14.82: Gemini specifically — it is the one with a real daily limit */}
-                                        {aiDailyCounts.gemini > 0 && (
-                                            <span className="text-[10px] text-blue-400/70 whitespace-nowrap" title="Successful Gemini calls today, across all features. Gemini has a small free daily quota; Groq does not. Resets at midnight US Pacific.">
-                                                ✨ {aiDailyCounts.gemini.toLocaleString()} Gemini today
-                                            </span>
-                                        )}
                                     </div>
                                 )}
-                                <select value={familyFilter} onChange={e => setFamilyFilter(e.target.value)} className="p-2 lg:p-2.5 rounded-xl text-xs font-bold uppercase flex-1 min-w-[80px] sm:flex-initial"><option value="All">Family</option>{FAMILIES.map(f => <option key={f} value={f}>{f}</option>)}</select>
-                                <select value={difficultyFilter} onChange={e => setDifficultyFilter(e.target.value)} className="p-2 lg:p-2.5 rounded-xl text-xs font-bold uppercase flex-1 min-w-[100px] sm:flex-initial"><option value="All">Difficulty</option>{DIFFICULTIES.map(eff => <option key={eff} value={eff}>{eff}</option>)}</select>
                             </div>
                         </div>
                     </header>
@@ -13791,7 +13787,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     <h2 className="text-xl font-black main-gradient">🧹 Words to tidy up · {tidyList.length}</h2>
                                     <button onClick={() => { setTidyList(null); loadToday().then(() => setShowToday(true)); }} className="text-slate-400 hover:text-white text-3xl leading-none">×</button>
                                 </div>
-                                <p className="text-xs text-slate-300 mb-3">Open any word to check its data. When you close it you come back here. Leave whenever you want: the rest stay in this list and in the "⚠ To review" filter.</p>
+                                <p className="text-xs text-slate-300 mb-3">Open any word to check its data. When you close it you come back here. Leave whenever you want: the rest stay in this list and in the "⚠ Data to check" filter.</p>
                                 <div className="divide-y divide-white/5 rounded-xl border border-white/10 max-h-[60vh] overflow-y-auto">
                                     {tidyList.map(w => {
                                         let notes = []; try { notes = JSON.parse(w.verify_notes || '[]'); } catch (e) {}
@@ -13968,7 +13964,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             {mistakesDue > 0 && <button onClick={() => { closeSessionScreen(); setShowFixIt(true); }} className="w-full py-4 rounded-2xl bg-orange-700 hover:bg-orange-600 text-white font-black">🩹 Fix {mistakesDue} mistake{mistakesDue > 1 ? 's' : ''} (~{Math.max(2, Math.round(mistakesDue * 0.6))} min)</button>}
                                             {tidy.length > 0 && <button autoFocus onClick={() => startTidyUp(tidy)} className="w-full py-4 rounded-2xl bg-orange-600 hover:bg-orange-500 text-white font-black">🧹 Tidy up {tidy.length} word{tidy.length > 1 ? 's' : ''} (~{Math.max(1, Math.round(tidy.length / 2))} min)</button>}
                                             <button autoFocus={!tidy.length} onClick={() => { closeSessionScreen(); loadToday(); }} className={`w-full py-3 rounded-2xl font-black ${tidy.length ? 'bg-slate-800 hover:bg-slate-700 text-slate-200' : 'bg-teal-600 hover:bg-teal-500 text-white'}`}>{tidy.length ? 'Later — done for today' : 'Done for today'}</button>
-                                            {tidy.length > 0 && <div className="text-xs text-slate-400">They stay in Today and in the "⚠ To review" filter until you check them.</div>}
+                                            {tidy.length > 0 && <div className="text-xs text-slate-400">They stay in Today and in the "⚠ Data to check" filter until you check them.</div>}
                                         </div>
                                     </div>
                                 );
