@@ -74,7 +74,7 @@ export default function FixIt({ supabase, aiAsk, inSession, onClose }) {
             const kind = verdict === 'correct' ? 'good' : verdict === 'partial' ? 'half' : verdict === 'wrong' ? 'bad' : '';
             if (kind) { setFx(kind); tone(kind); setTimeout(() => setFx(''), 900); }
             if (patch && patch.mastered_at) confetti(60); else if (verdict === 'correct') confetti(25);
-        } catch (e) { console.warn('[Fix it] check failed', e); setErr('The AI could not check it. Try again in a moment.'); }
+        } catch (e) { console.warn('[Fix it] check failed', e); setErr(`The AI could not check it${e && e.message && e.message !== 'no verdict' ? ` (${e.message})` : ''}. Wait a moment and try again.`); }
         setChecking(false);
     }
     function next() {

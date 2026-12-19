@@ -38,7 +38,7 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
         const token = ++qTokenRef.current;
         setQLoading(true); setQuestion(''); setWarn('');
         const avoid = synonymList(w).slice(0, 8);
-        let q = '', fallback = '';
+        let q = '', fallback = '', why = '';
         try {
             // V17.05: the meaning is fetched first so the question can't use its words
             if (meaningRef.current.id !== w.id) {
@@ -57,11 +57,11 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
                 if (rev && rev.gives_away === true) { console.log('[My Sentence] the reviewer says it gives the meaning away (' + (rev.words || '') + '):', cand); continue; }
                 q = cand; break;
             }
-        } catch (e) { console.warn('[My Sentence] question failed', e); }
+        } catch (e) { console.warn('[My Sentence] question failed', e); why = e.message || ''; }
         if (!q && fallback) q = fallback;
         if (token !== qTokenRef.current) return;
         setQuestion(q || '');
-        if (!q) setWarn('The AI could not prepare a question. Try 🔄 Another, or skip this word.');
+        if (!q) setWarn(`The AI could not prepare a question${why ? ` (${why})` : ''}. Wait a moment and try 🔄 Another question, or skip this word.`);
         setQLoading(false);
         setTimeout(() => inputRef.current && inputRef.current.focus(), 50);
     }
@@ -135,7 +135,7 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
             setResult({ ...j, recorded, change: change || '' });
         } catch (e) {
             console.warn('[My Sentence] judge failed', e);
-            setWarn('The AI could not check your answer. Try again in a moment.');
+            setWarn(`The AI could not check your answer${e && e.message && e.message !== 'bad judgement' ? ` (${e.message})` : ''}. Wait a moment and press Check again.`);
         }
         setChecking(false);
     }
@@ -239,7 +239,7 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
                     <div className="grid grid-cols-3 gap-2 mt-3">
                         <button onClick={showHint} disabled={!!hint || dontKnow} title="Shows the meaning. A correct answer then counts a bit less." className="py-3 rounded-xl font-black text-sm bg-yellow-600/80 hover:bg-yellow-500 text-white disabled:opacity-40">💡 Hint</button>
                         <button onClick={iDontKnow} disabled={dontKnow || attempt > 1} title="Shows the meaning and an example. Counts as not known yet; then you still write a sentence for practice." className="py-3 rounded-xl font-black text-sm bg-slate-700 hover:bg-slate-600 text-white disabled:opacity-40">❓ I don't know it</button>
-                        <button onClick={check} disabled={!answer.trim() || checking || qLoading} className="py-3 rounded-xl font-black text-sm bg-teal-600 hover:bg-teal-500 text-white disabled:opacity-40">{checking ? 'Checking…' : 'Check ▶'}</button>
+                        <button onClick={check} disabled={!answer.trim() || checking || qLoading || !question} className="py-3 rounded-xl font-black text-sm bg-teal-600 hover:bg-teal-500 text-white disabled:opacity-40">{checking ? 'Checking…' : 'Check ▶'}</button>
                     </div>
                     {warn && !question && !qLoading && <button onClick={next} className="mt-3 w-full text-sm font-bold text-slate-400 hover:text-white">Skip this word →</button>}
                 </>

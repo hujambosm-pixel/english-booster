@@ -126,8 +126,9 @@ export default function KeyWord({ supabase, aiAsk, onClose }) {
         setMarking(true);
         let r = markByRules(d, text);
         if (!r) {
-            try { r = cleanMark(await aiAsk(markPrompt(d, text.trim())), d); } catch (e) { console.warn('[Key Word] marking failed', e); }
-            if (!r) { setMarking(false); setErr('The AI could not mark your answer. Try again in a moment.'); return; }
+            let why = '';
+            try { r = cleanMark(await aiAsk(markPrompt(d, text.trim())), d); } catch (e) { console.warn('[Key Word] marking failed', e); why = e.message || ''; }
+            if (!r) { setMarking(false); setErr(`The AI could not mark your answer${why ? ` (${why})` : ''}. Wait a moment and try again.`); return; }
         }
         setErr('');
         const patch = itemAfterResult(cur, r.marks);

@@ -337,28 +337,49 @@ ALTER TABLE vocabulary_v4
             }, [supabase]);
 
             // AI call for word data: Groq first (generous quota), Gemini if Groq fails
+            // 🆕 V17.09: a busy Groq (too many requests per minute) is waited for and retried, then the fast model,
+            // then Gemini. When everything fails, the error says why.
             async function aiAsk(prompt, json = true) {
                 const system = 'You are an expert British English lexicographer. Be precise. Reply ONLY with valid JSON when asked for JSON.';
+                const reasons = [];
                 if (groqApiKey.trim()) {
-                    try {
-                        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${groqApiKey.trim()}` },
-                            body: JSON.stringify({ model: GROQ_MODEL_LARGE, temperature: 0.2, max_tokens: 1500, reasoning_effort: GROQ_REASONING_EFFORT,
-                                ...(json ? { response_format: { type: 'json_object' } } : {}),
-                                messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] })
-                        });
-                        if (res.ok) {
-                            const text = stripReasoningBlocks((await res.json()).choices?.[0]?.message?.content || '').trim();
-                            if (text) return json ? parseLooseJson(text) : text;
+                    for (const [model, tries] of [[GROQ_MODEL_LARGE, 2], [GROQ_MODEL_FAST, 1]]) {
+                        for (let t = 0; t < tries; t++) {
+                            try {
+                                const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${groqApiKey.trim()}` },
+                                    body: JSON.stringify({ model, temperature: 0.2, max_tokens: 2500, reasoning_effort: GROQ_REASONING_EFFORT,
+                                        ...(json ? { response_format: { type: 'json_object' } } : {}),
+                                        messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] })
+                                });
+                                if (res.ok) {
+                                    const text = stripReasoningBlocks((await res.json()).choices?.[0]?.message?.content || '').trim();
+                                    if (text) return json ? parseLooseJson(text) : text;
+                                    reasons.push(`${model}: empty answer`);
+                                    break;
+                                }
+                                if (res.status === 429) {
+                                    const wait = Math.min(Number(res.headers.get('retry-after')) || parseFloat(res.headers.get('x-ratelimit-reset-tokens')) || 6, 15);
+                                    reasons.push('Groq is busy (too many requests per minute)');
+                                    if (t + 1 < tries) { await new Promise(r => setTimeout(r, wait * 1000)); continue; }
+                                    break;
+                                }
+                                const body = await res.json().catch(() => ({}));
+                                reasons.push(`Groq ${res.status}${body?.error?.message ? ': ' + body.error.message : ''}`);
+                                break;
+                            } catch (e) { reasons.push('Groq: ' + (e.message || 'network error')); break; }
                         }
-                    } catch (e) { console.warn('[aiAsk] Groq failed', e); }
-                }
+                    }
+                } else reasons.push('no Groq key in Settings');
                 if (geminiApiKey.trim() && !readGeminiQuota().exhausted) {
-                    const text = await callGemini(geminiApiKey.trim(), system, prompt, 'Word data', { json, maxOutputTokens: 1200, temperature: 0.2, timeoutMs: 25000 });
-                    return json ? parseLooseJson(text) : text;
-                }
-                throw new Error('No AI available (check the Groq / Gemini keys)');
+                    try {
+                        const text = await callGemini(geminiApiKey.trim(), system, prompt, 'Word data', { json, maxOutputTokens: 1200, temperature: 0.2, timeoutMs: 25000 });
+                        return json ? parseLooseJson(text) : text;
+                    } catch (e) { reasons.push('Gemini: ' + (e.message || 'failed')); }
+                } else reasons.push(geminiApiKey.trim() ? "Gemini's daily quota is used up" : 'no Gemini key');
+                console.warn('[aiAsk] failed:', reasons);
+                throw new Error([...new Set(reasons)].join(' · '));
             }
 
             // background check: one word at a time, a little apart, never blocking an exercise
@@ -399,6 +420,7 @@ ALTER TABLE vocabulary_v4
                         console.log(`[Verify] "${w.vocabulary}" → ${r.status}`, r.issues);
                     } catch (e) { console.warn('[Verify] skipped', w0.vocabulary, e.message); }
                     await new Promise(r => setTimeout(r, 1500));
+                    while (exerciseOpenRef.current) await new Promise(r => setTimeout(r, 4000)); // 🆕 V17.09: practice first
                 }
                 verifyBusyRef.current = false;
             }
@@ -699,12 +721,25 @@ ALTER TABLE vocabulary_v4
                 setWords(prev => prev.map(x => x.id === w.id ? { ...x, ...patch } : x));
                 playTone('flag'); setFlagPulse(true); setTimeout(() => setFlagPulse(false), 1200);
             }
+            // 🆕 V17.09: the tidy-up is a list: open any word, come back to the list, leave whenever you want
+            const [tidyList, setTidyList] = useState(null);
             function startTidyUp(list) {
                 if (!list || !list.length) return;
                 setShowToday(false); closeSessionScreen();
-                reviewFromTodayRef.current = true;
-                reviewQueueRef.current = list.slice(1);
-                openWordWithVerify(list[0]);
+                reviewQueueRef.current = [];
+                setTidyList(list);
+            }
+            function openTidyWord(w) {
+                tidyReturnRef.current = true;
+                setTidyList(prev => prev); // keep it; it is hidden while the word is open
+                setTidyHidden(true);
+                openWordWithVerify(w);
+            }
+            const tidyReturnRef = useRef(false);
+            const [tidyHidden, setTidyHidden] = useState(false);
+            async function refreshTidyList() {
+                const { data } = await supabase.from('vocabulary_v4').select('*').eq('verify_status', 'review').is('deleted_at', null).limit(200);
+                setTidyList(data || []);
             }
             function openTalkPreset(list, mode) {
                 livePresetRef.current = list;
@@ -2518,11 +2553,13 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const reviewQueueRef = useRef([]);
             const sessionUndoRef = useRef(null);
             const [showDataMenu, setShowDataMenu] = useState(false);
+            const exerciseOpenRef = useRef(false); // 🆕 V17.09
             const exerciseOpen = showFlashcards || showTranslation || showLiveModal || showSelection || showGuesswork || showDictation || showWriting || showMySentence || showKeyWord || showFixIt;
             const exerciseWasOpenRef = useRef(false);
             const editWasOpenRef = useRef(false);
             useEffect(() => {
                 if (editWasOpenRef.current && !showAddModal) {
+                    if (tidyReturnRef.current) { tidyReturnRef.current = false; setTidyHidden(false); refreshTidyList(); editWasOpenRef.current = showAddModal; return; } // 🆕 V17.09
                     // 🆕 V17.0: tidy-up goes word after word, then back to Today
                     if (reviewQueueRef.current.length) {
                         const nextW = reviewQueueRef.current.shift();
@@ -2552,6 +2589,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                     startLiveSession('preset');
                 }
             }, [showLiveModal, liveFilter, liveMode]);
+            useEffect(() => { exerciseOpenRef.current = exerciseOpen; }, [exerciseOpen]);
             useEffect(() => {
                 // 🆕 V17.0: the session screen covers the swap between exercises — nothing flashes
                 if (exerciseOpen && sessionView && sessionView.type === 'loading') setTimeout(() => setSessionView(v => (v && v.type === 'loading') ? null : v), 350);
@@ -5943,7 +5981,7 @@ Return ONLY the JSON object.`;
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
                     if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.08', tables };
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.09', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
@@ -7968,7 +8006,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.08</span>
+                                        English Booster <span className="version-text">v17.09</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -13681,6 +13719,33 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         </>
                                     );
                                 })()}
+                            </div>
+                        </div>
+                    )}
+
+                    {/* 🆕 V17.09: tidy-up list */}
+                    {tidyList && !tidyHidden && (
+                        <div className="fixed inset-0 bg-black/90 flex items-start sm:items-center justify-center p-3 overflow-y-auto" style={{ zIndex: 170 }}>
+                            <div className="glass-card rounded-3xl w-full max-w-xl p-5 sm:p-6 my-4">
+                                <div className="flex items-center justify-between mb-1">
+                                    <h2 className="text-xl font-black main-gradient">🧹 Words to tidy up · {tidyList.length}</h2>
+                                    <button onClick={() => { setTidyList(null); loadToday().then(() => setShowToday(true)); }} className="text-slate-400 hover:text-white text-3xl leading-none">×</button>
+                                </div>
+                                <p className="text-xs text-slate-300 mb-3">Open any word to check its data. When you close it you come back here. Leave whenever you want: the rest stay in this list and in the "⚠ To review" filter.</p>
+                                <div className="divide-y divide-white/5 rounded-xl border border-white/10 max-h-[60vh] overflow-y-auto">
+                                    {tidyList.map(w => {
+                                        let notes = []; try { notes = JSON.parse(w.verify_notes || '[]'); } catch (e) {}
+                                        const why = notes.some(n => n.field === 'you') ? '🚩 flagged by you' : [...new Set(notes.map(n => n.field))].filter(Boolean).join(', ') || 'check';
+                                        return (
+                                            <button key={w.id} onClick={() => openTidyWord(w)} className="w-full text-left p-3 hover:bg-white/5 flex items-center gap-3">
+                                                <span className="flex-1"><span className="font-bold text-white">{w.vocabulary}</span><span className="block text-xs text-slate-400">⚠ {why}</span></span>
+                                                <span className="text-xs font-black text-orange-300">Open ▶</span>
+                                            </button>
+                                        );
+                                    })}
+                                    {!tidyList.length && <div className="p-6 text-center text-green-300 text-sm">✅ All tidy!</div>}
+                                </div>
+                                <button onClick={() => { setTidyList(null); loadToday().then(() => setShowToday(true)); }} className="mt-4 w-full py-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-black">Done for now</button>
                             </div>
                         </div>
                     )}
