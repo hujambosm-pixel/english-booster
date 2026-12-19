@@ -1,6 +1,7 @@
 // 🆕 V17.05: 🎓 C1 Bank — Cambridge questions, separate from the personal vocabulary list
 import React, { useState, useEffect } from 'react';
-import { C1_PARTS, C1_SQL, whenText } from './keyWord.js';
+import { createPortal } from 'react-dom';
+import { C1_PARTS, C1_SQL, whenText, checkItem, TAGS } from './keyWord.js';
 
 const PAGE = 50;
 
@@ -13,6 +14,77 @@ export function itemsFromFile(parsed) {
         for (const k of ['saved', 'stability', 'due', 'lapses', 'attempts', 'best_marks', 'last_marks', 'last_practised', 'created_at', 'deleted_at']) if (x[k] !== undefined && x[k] !== null) row[k] = x[k];
         return row;
     }).filter(r => r.data && r.data.first && (r.part !== 4 || (r.data.key && r.data.answer)));
+}
+
+/** V17.06: ✏️ edit a C1 question (Part 4 fields), with 🗑 Delete inside. */
+export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose }) {
+    const d0 = row.data || {};
+    const [f, setF] = useState({
+        first: d0.first || '', key: d0.key || '', before: d0.before || '', answer: d0.answer || '', after: d0.after || '',
+        alternatives: (d0.alternatives || []).join('\n'), key_answer: d0.key_answer || '', explanation: d0.explanation || ''
+    });
+    const [tags, setTags] = useState(row.tags || []);
+    const [saving, setSaving] = useState(false);
+    const set = k => e => setF(prev => ({ ...prev, [k]: e.target.value }));
+    const data = { ...d0, ...f, key: f.key.trim().toUpperCase(), alternatives: f.alternatives.split('\n').map(x => x.trim()).filter(Boolean) };
+    const problem = row.part === 4 ? checkItem(data) : null;
+    async function save() {
+        setSaving(true);
+        const { error } = await supabase.from('c1_items').update({ data, tags }).eq('id', row.id);
+        setSaving(false);
+        if (error) { alert('❌ ' + error.message); return; }
+        onSaved({ ...row, data, tags });
+    }
+    async function remove() {
+        if (!confirm('Delete this question from the C1 bank?')) return;
+        const deleted_at = new Date().toISOString();
+        const { error } = await supabase.from('c1_items').update({ deleted_at }).eq('id', row.id);
+        if (error) { alert('❌ ' + error.message); return; }
+        onDeleted(row.id);
+    }
+    const field = (label, k, rows = 1, hint) => (
+        <label className="block">
+            <span className="text-[11px] uppercase font-black text-slate-400 tracking-widest">{label}</span>
+            {hint && <span className="text-[11px] text-slate-500 ml-2">{hint}</span>}
+            {rows > 1 ? <textarea rows={rows} value={f[k]} onChange={set(k)} className="w-full mt-1 p-2.5 rounded-xl text-sm bg-slate-900 border border-white/10 text-white" />
+                : <input value={f[k]} onChange={set(k)} className="w-full mt-1 p-2.5 rounded-xl text-sm bg-slate-900 border border-white/10 text-white" />}
+        </label>
+    );
+    // rendered on <body> so no parent container (blur, scroll) can sit on top of it
+    return createPortal(
+        <div className="fixed inset-0 bg-black/90 flex items-start sm:items-center justify-center p-3 overflow-y-auto" style={{ zIndex: 300 }}>
+            <div className="glass-card rounded-3xl w-full max-w-xl p-5 sm:p-6 space-y-3 my-4">
+                <div className="flex items-center justify-between">
+                    <h2 className="text-xl font-black main-gradient">✏️ Edit question</h2>
+                    <span className="text-xs text-slate-400">{row.source === 'doc' ? `📘 ${row.ref || ''}` : '✨ AI'} · Part {row.part}</span>
+                </div>
+                {field('First sentence', 'first', 2)}
+                {field('Key word', 'key')}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">{field('Before the gap', 'before', 2)}{field('After the gap', 'after', 2)}</div>
+                {field('Answer', 'answer', 1, '3–6 words with the key word')}
+                {field('Also accepted', 'alternatives', 3, 'one per line')}
+                {field('Answer key as printed', 'key_answer', 1, 'optional')}
+                {field('Explanation', 'explanation', 2)}
+                <div>
+                    <span className="text-[11px] uppercase font-black text-slate-400 tracking-widest">Tests</span>
+                    <div className="flex flex-wrap gap-1.5 mt-1">
+                        {TAGS.map(t => (
+                            <button key={t} type="button" onClick={() => setTags(v => v.includes(t) ? v.filter(x => x !== t) : [...v, t])}
+                                className={`px-2 py-1 rounded-lg text-xs font-bold ${tags.includes(t) ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{t}</button>
+                        ))}
+                    </div>
+                </div>
+                <div className="p-3 rounded-xl bg-white text-slate-900 text-sm">{data.first}<div className="text-center font-black my-1">{data.key}</div>{data.before} <b className="text-indigo-700 underline">{data.answer}</b> {data.after}</div>
+                {problem && <p className="text-sm text-orange-300">⚠ {problem}</p>}
+                <div className="flex gap-2 pt-1">
+                    <button onClick={remove} className="px-4 py-3 rounded-xl bg-red-900/50 hover:bg-red-800 text-red-200 font-bold text-sm">🗑 Delete</button>
+                    <button onClick={onClose} className="flex-1 py-3 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-bold text-sm">Cancel</button>
+                    <button onClick={save} disabled={saving} className="flex-1 py-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-black text-sm disabled:opacity-50">{saving ? 'Saving…' : 'Save'}</button>
+                </div>
+            </div>
+        </div>,
+        document.body
+    );
 }
 
 /** Insert questions that aren't in the bank yet (same part, first sentence and key word = same question). */
@@ -43,6 +115,7 @@ export default function C1Bank({ supabase, state, onPractise }) {
     const [loading, setLoading] = useState(false);
     const [open, setOpen] = useState(null);
     const [msg, setMsg] = useState('');
+    const [editing, setEditing] = useState(null); // V17.06
 
     useEffect(() => { if (state === 'ready') load(0); }, [state, part, source, onlySaved, search]);
 
@@ -129,7 +202,7 @@ export default function C1Bank({ supabase, state, onPractise }) {
                                             <div className="text-xs text-slate-400 mt-0.5"><b className="text-slate-200">{d.key}</b> · {r.source === 'doc' ? `📘 ${r.ref || ''}` : '✨ AI'}{r.attempts ? ` · done ${r.attempts}× · last ${r.last_marks}/2 · back ${whenText(r.due)}` : ' · not done yet'}</div>
                                         </button>
                                         <button onClick={() => patch(r, { saved: !r.saved })} title={r.saved ? 'Saved' : 'Save'} className="text-lg">{r.saved ? '⭐' : '☆'}</button>
-                                        <button onClick={() => { if (confirm('Remove this question from the bank?')) { patch(r, { deleted_at: new Date().toISOString() }); setRows(prev => prev.filter(x => x.id !== r.id)); } }} title="Remove" className="text-sm opacity-60 hover:opacity-100">🗑</button>
+                                        <button onClick={() => setEditing(r)} title="Edit (delete is inside)" className="text-sm opacity-70 hover:opacity-100">✏️</button>
                                     </div>
                                     {isOpen && (
                                         <div className="mt-2 p-3 rounded-xl bg-slate-900/70 space-y-1">
@@ -144,6 +217,9 @@ export default function C1Bank({ supabase, state, onPractise }) {
                         })}
                         {!rows.length && !loading && <div className="p-6 text-center text-slate-400 text-sm">No questions yet. Use 📥 Import questions, or ✨ New in the Key Word exercise.</div>}
                     </div>
+                    {editing && <C1ItemEditor supabase={supabase} row={editing} onClose={() => setEditing(null)}
+                        onSaved={r => { setRows(prev => prev.map(x => x.id === r.id ? r : x)); setEditing(null); }}
+                        onDeleted={id => { setRows(prev => prev.filter(x => x.id !== id)); setCount(c => c - 1); setEditing(null); }} />}
                     {rows.length < count && <button onClick={() => load(page + 1)} className="mt-3 w-full py-2 rounded-xl bg-slate-800 text-slate-300 text-sm font-bold">Load more</button>}
                 </>
             )}

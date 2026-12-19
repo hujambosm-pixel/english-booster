@@ -161,12 +161,14 @@ Check, like an examiner would (compare both sentences, cross out what is repeate
 1. Do both sentences mean the same, with NO information lost or added?
 2. Is the completed second sentence fully grammatical and natural?
 3. Is there one clear answer? (If the solver's answer is also correct, it must be in the accepted answers.)
-4. Does it test two things (a grammatical change and a lexical chunk), at C1 level, not trivial?
+4. Does it test TWO things (a grammatical change AND a lexical chunk), at real C1 level? REJECT items that test only one thing, or that are B2 level or easier (e.g. a plain "although → despite + -ing" change).
 5. Is every accepted answer 3–6 words including the key word, with the key word unchanged?
 6. If it uses inversion, is it exactly right?
 ${INVERSION_GUIDE}
 
-Reply ONLY with JSON: {"ok": true|false, "problems": ["..."], "add_alternatives": ["other correct answers to accept, if any"]}`;
+Also give the correct tags: what the item really tests, one or two of: ${TAGS.join(', ')}.
+
+Reply ONLY with JSON: {"ok": true|false, "problems": ["..."], "add_alternatives": ["other correct answers to accept, if any"], "tags": ["..."]}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -203,13 +205,32 @@ ${INVERSION_GUIDE}
 
 Official rules: 1 mark for each part that is right. Spelling must be correct. The completed sentence must be grammatical and keep the meaning of the first sentence. Accept answers outside the key ONLY if they are fully correct and natural. Be as strict as Cambridge.
 
-Reply ONLY with JSON: {"marks": 0|1|2, "parts": [{"part": "part 1 of the key", "ok": true|false, "note": "max 15 words"}, {"part": "part 2 of the key", "ok": true|false, "note": "max 15 words"}], "note": "one short sentence for the candidate"}`;
+For each part: "part" = the EXACT words of the answer key for that part (copied, not described); "yours" = the words of the candidate's answer that correspond to it ("" if missing); "note" = why it is right or wrong.
+
+Reply ONLY with JSON: {"marks": 0|1|2, "parts": [{"part": "exact words of part 1 of the key", "yours": "...", "ok": true|false, "note": "max 15 words"}, {"part": "exact words of part 2 of the key", "yours": "...", "ok": true|false, "note": "max 15 words"}], "note": "one short sentence for the candidate"}`;
 }
 
-export function cleanMark(raw) {
+/** V17.06: the two halves of the key, when the item doesn't store them (plain split of the words). */
+export function keyHalves(d) {
+    if (Array.isArray(d.parts) && d.parts.length === 2 && d.parts.every(Boolean)) return d.parts;
+    const w = String(d.answer || '').split(/\s+/).filter(Boolean);
+    const cut = Math.ceil(w.length / 2);
+    return [w.slice(0, cut).join(' '), w.slice(cut).join(' ')];
+}
+
+export function cleanMark(raw, d) {
     const marks = Number(raw && raw.marks);
     if (![0, 1, 2].includes(marks)) return null;
-    const parts = Array.isArray(raw.parts) ? raw.parts.slice(0, 2).map(p => ({ part: String(p.part || ''), ok: !!p.ok, note: String(p.note || '') })) : [];
+    const keyText = d ? clean(acceptedAnswers(d).join(' | ')) : '';
+    const halves = d ? keyHalves(d) : ['', ''];
+    let parts = Array.isArray(raw.parts) ? raw.parts.slice(0, 2).map((p, i) => {
+        let part = String(p.part || '').trim();
+        // V17.06: a part must be words of the key, not a description of it
+        if (d && (!part || !keyText.includes(clean(part)))) part = halves[i] || part;
+        return { part, yours: String(p.yours || '').trim(), ok: !!p.ok, note: String(p.note || '') };
+    }) : [];
+    // the marks must agree with the parts
+    if (parts.length === 2 && (marks === 0 || marks === 2)) parts = parts.map(p => ({ ...p, ok: marks === 2 }));
     return { marks, parts, note: String(raw.note || '') };
 }
 

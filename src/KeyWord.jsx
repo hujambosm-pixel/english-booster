@@ -1,7 +1,10 @@
 // 🆕 V17.04 → V17.05: 🔑 Key Word — C1 Advanced Use of English Part 4, from the C1 bank (Cambridge only)
 import React, { useState, useEffect, useRef } from 'react';
 import { RUBRIC, FIRST_NUMBER, ITEMS, generatePrompt, checkItem, solvePrompt, reviewPrompt, sameAnswer, acceptedAnswers, countWords, hasKeyWord,
-    markByRules, markPrompt, cleanMark, itemAfterResult, whenText, TAGS } from './keyWord.js';
+    markByRules, markPrompt, cleanMark, itemAfterResult, whenText, TAGS, keyHalves } from './keyWord.js';
+import { C1ItemEditor } from './C1Bank.jsx';
+import { tone, confetti } from './fx.js';
+const PASS = 0.65; // C1 pass mark is around 60–65 %
 
 const MODES = [
     { key: 'review', icon: '🔁', label: 'Review', desc: 'Questions that are due again (the ones you failed come back sooner).' },
@@ -26,6 +29,8 @@ export default function KeyWord({ supabase, aiAsk, onClose }) {
     const [genStatus, setGenStatus] = useState('');
     const [noMore, setNoMore] = useState(false);
     const [err, setErr] = useState('');
+    const [editing, setEditing] = useState(false); // V17.06
+    const [fx, setFx] = useState('');               // V17.06: good | half | bad (card animation)
     const examplesRef = useRef([]);
     const buildingRef = useRef(false);
     const aliveRef = useRef(true);
@@ -71,10 +76,10 @@ export default function KeyWord({ supabase, aiAsk, onClose }) {
     async function buildNew() {
         const ex = examplesRef.current;
         const avoid = rows.map(r => r.data.key);
-        for (let tryNo = 0; tryNo < 4; tryNo++) {
+        for (let tryNo = 0; tryNo < 6; tryNo++) {
             if (!aliveRef.current) return null;
             try {
-                setGenStatus(tryNo ? `Rejected a question that wasn't strict enough — writing another (${tryNo + 1}/4)…` : 'Writing a question…');
+                setGenStatus(tryNo ? `Rejected a question that wasn't exam standard — writing another (${tryNo + 1}/6)…` : 'Writing a question…');
                 const examples = shuffle(ex).slice(0, 4).map(r => r.data);
                 const focus = Math.random() < 0.6 ? shuffle(TAGS)[0] : '';
                 const d = await aiAsk(generatePrompt(examples, focus, avoid));
@@ -90,7 +95,8 @@ export default function KeyWord({ supabase, aiAsk, onClose }) {
                 const extra = (rev.add_alternatives || []).filter(a => a && hasKeyWord(a, d.key) && countWords(a) >= 3 && countWords(a) <= 6 && !acceptedAnswers(d).some(x => sameAnswer(x, a)));
                 d.alternatives = [...d.alternatives, ...extra];
                 if (solved && !acceptedAnswers(d).some(x => sameAnswer(x, solved))) { console.log('[Key Word] the solver found another answer the editor did not accept:', solved, d); continue; }
-                const tags = (Array.isArray(d.tags) ? d.tags : []).filter(t => TAGS.includes(t)).slice(0, 2);
+                const tags = (Array.isArray(rev.tags) && rev.tags.length ? rev.tags : Array.isArray(d.tags) ? d.tags : []).filter(t => TAGS.includes(t)).slice(0, 2);
+                if (!Array.isArray(d.parts) || d.parts.length !== 2) d.parts = keyHalves(d);
                 const { data: row, error } = await supabase.from('c1_items').insert({ part: 4, source: 'ai', data: { first: d.first, key: d.key, before: d.before || '', after: d.after || '', answer: d.answer, alternatives: d.alternatives, parts: d.parts, explanation: d.explanation || '' }, tags }).select().single();
                 if (error) throw error;
                 return row;
@@ -120,7 +126,7 @@ export default function KeyWord({ supabase, aiAsk, onClose }) {
         setMarking(true);
         let r = markByRules(d, text);
         if (!r) {
-            try { r = cleanMark(await aiAsk(markPrompt(d, text.trim()))); } catch (e) { console.warn('[Key Word] marking failed', e); }
+            try { r = cleanMark(await aiAsk(markPrompt(d, text.trim())), d); } catch (e) { console.warn('[Key Word] marking failed', e); }
             if (!r) { setMarking(false); setErr('The AI could not mark your answer. Try again in a moment.'); return; }
         }
         setErr('');
@@ -129,22 +135,28 @@ export default function KeyWord({ supabase, aiAsk, onClose }) {
         if (error) console.warn('[Key Word] could not save the result', error);
         setRows(prev => prev.map((x, i) => i === idx ? { ...x, ...patch } : x));
         setScores(prev => [...prev, { n: number, d, marks: r.marks }]);
+        if (r.marks === 2 && !r.parts.length) r.parts = keyHalves(d).map(part => ({ part, yours: '', ok: true, note: '' }));
         setResult({ ...r, given: text.trim(), next: whenText(patch.due) });
         setMarking(false);
+        // V17.06: feedback effects
+        const kind = r.marks === 2 ? 'good' : r.marks === 1 ? 'half' : 'bad';
+        setFx(kind); tone(kind); if (kind === 'good') confetti(30);
+        setTimeout(() => setFx(''), 900);
     }
     async function toggleSave() {
         const v = !cur.saved;
         setRows(prev => prev.map((x, i) => i === idx ? { ...x, saved: v } : x));
         await supabase.from('c1_items').update({ saved: v }).eq('id', cur.id);
     }
-    async function discard() {
-        if (!confirm('Remove this question from the bank? (for questions that are wrong or ambiguous)')) return;
-        await supabase.from('c1_items').update({ deleted_at: new Date().toISOString() }).eq('id', cur.id);
-        setRows(prev => prev.map((x, i) => i === idx ? { ...x, deleted_at: 'now' } : x));
-    }
+
     function next() {
         setAnswer(''); setResult(null); setErr('');
-        if (idx >= lastIndex) { setFinished(true); loadCounts(); }
+        if (idx >= lastIndex) {
+            setFinished(true); loadCounts();
+            const all = [...scores];
+            const got = all.reduce((t, x) => t + x.marks, 0);
+            if (all.length && got / (all.length * 2) >= PASS) { tone('done'); confetti(80); }
+        }
         else setIdx(idx + 1);
     }
 
@@ -186,6 +198,8 @@ export default function KeyWord({ supabase, aiAsk, onClose }) {
             <div className="w-full max-w-2xl mx-auto space-y-4 text-center">
                 <div className="text-6xl">🔑</div>
                 <h2 className="text-2xl font-black text-white">Part 4 · {got} / {scores.length * 2}</h2>
+                <p className={`text-sm font-bold ${got / Math.max(1, scores.length * 2) >= PASS ? 'text-green-300' : 'text-orange-300'}`}>{got / Math.max(1, scores.length * 2) >= PASS ? '✅ Exam pass level (about 65 % or more)' : 'Below exam pass level (about 65 %) — they come back for review'}</p>
+                {mode === 'new' && scores.length < ITEMS && <p className="text-xs text-slate-400">Only {scores.length} new question{scores.length === 1 ? '' : 's'} passed the checks this time.</p>}
                 <div className="text-left rounded-2xl bg-slate-800/60 border border-white/10 divide-y divide-white/5">
                     {scores.map(s => (
                         <div key={s.n} className="px-4 py-2 text-sm flex gap-3"><span className="font-black text-slate-300 w-6">{s.n}</span><span className="flex-1 text-white truncate">{s.d.first}</span><span className={s.marks === 2 ? 'text-green-300' : s.marks === 1 ? 'text-yellow-300' : 'text-red-300'}>{s.marks}/2</span></div>
@@ -210,7 +224,13 @@ export default function KeyWord({ supabase, aiAsk, onClose }) {
                 </div>
             ) : (
                 <>
-                    <div className="rounded-3xl p-5 sm:p-7 bg-white text-slate-900 shadow-2xl relative">
+                    <style>{`@keyframes kwShake{0%,100%{transform:none}20%{transform:translateX(-10px)}40%{transform:translateX(9px)}60%{transform:translateX(-6px)}80%{transform:translateX(4px)}}
+                        @keyframes kwGlow{0%{box-shadow:0 0 0 0 rgba(74,222,128,.9)}100%{box-shadow:0 0 0 22px rgba(74,222,128,0)}}
+                        @keyframes kwHalf{0%{box-shadow:0 0 0 0 rgba(250,204,21,.9)}100%{box-shadow:0 0 0 18px rgba(250,204,21,0)}}
+                        @keyframes kwPop{0%{transform:scale(.6);opacity:0}60%{transform:scale(1.08);opacity:1}100%{transform:scale(1)}}
+                        @media (prefers-reduced-motion: reduce){.kw-anim{animation:none!important}}`}</style>
+                    <div className="rounded-3xl p-5 sm:p-7 bg-white text-slate-900 shadow-2xl relative kw-anim"
+                        style={fx === 'bad' ? { animation: 'kwShake .5s' } : fx === 'good' ? { animation: 'kwGlow .8s' } : fx === 'half' ? { animation: 'kwHalf .8s' } : undefined}>
                         <div className="flex gap-3">
                             <span className="font-black text-lg">{number}</span>
                             <div className="flex-1 space-y-4 text-lg leading-relaxed">
@@ -239,8 +259,14 @@ export default function KeyWord({ supabase, aiAsk, onClose }) {
                     {result && (
                         <div className="space-y-3 mt-4">
                             <div className={`p-4 rounded-2xl border ${result.marks === 2 ? 'border-green-500/50 bg-green-900/20 text-green-100' : result.marks === 1 ? 'border-yellow-500/50 bg-yellow-900/20 text-yellow-100' : 'border-red-500/50 bg-red-900/20 text-red-100'}`}>
-                                <div className="font-black text-lg">{result.marks}/2 marks</div>
-                                {result.parts.map((p, k) => <div key={k} className="text-sm mt-1">{p.ok ? '✔' : '✘'} <b>{p.part}</b>{p.note ? ` — ${p.note}` : ''}</div>)}
+                                <div className="font-black text-lg kw-anim" style={{ animation: 'kwPop .45s ease-out' }}>{result.marks === 2 ? '🎉 ' : result.marks === 1 ? '👍 ' : ''}{result.marks}/2 marks</div>
+                                {result.parts.map((p, k) => (
+                                    <div key={k} className="text-sm mt-1.5 flex flex-wrap items-baseline gap-x-2">
+                                        <span>{p.ok ? '✔' : '✘'} <b>{p.part}</b></span>
+                                        {!p.ok && <span className="opacity-80">← you: <i>{p.yours || '(missing)'}</i></span>}
+                                        {p.note && <span className="opacity-80">· {p.note}</span>}
+                                    </div>
+                                ))}
                                 {result.note && <div className="text-sm mt-1">{result.note}</div>}
                             </div>
                             <div className="p-4 rounded-2xl bg-slate-800/70 border border-white/10 text-sm space-y-2">
@@ -253,8 +279,8 @@ export default function KeyWord({ supabase, aiAsk, onClose }) {
                             </div>
                             <div className="flex gap-2">
                                 <button onClick={toggleSave} className={`flex-1 py-3 rounded-xl font-black text-sm ${cur.saved ? 'bg-yellow-500 text-slate-900' : 'bg-slate-700 hover:bg-slate-600 text-white'}`}>{cur.saved ? '⭐ Saved' : '☆ Save'}</button>
-                                {!cur.deleted_at ? <button onClick={discard} title="Wrong or ambiguous question? Remove it from the bank" className="px-4 py-3 rounded-xl font-bold text-sm bg-slate-800 hover:bg-red-900/60 text-slate-300">🗑 Bad question</button>
-                                    : <span className="px-4 py-3 text-sm text-slate-400">Removed</span>}
+                                {!cur.deleted_at ? <button onClick={() => setEditing(true)} title="Edit this question (delete is inside)" className="px-4 py-3 rounded-xl font-bold text-sm bg-slate-800 hover:bg-slate-700 text-slate-200">✏️ Edit</button>
+                                    : <span className="px-4 py-3 text-sm text-slate-400">Deleted</span>}
                             </div>
                             <button autoFocus onClick={next} disabled={mode === 'new' && idx < lastIndex && !rows[idx + 1] && !noMore}
                                 className="w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-lg disabled:opacity-60">
@@ -264,6 +290,9 @@ export default function KeyWord({ supabase, aiAsk, onClose }) {
                     )}
                 </>
             )}
+            {editing && cur && <C1ItemEditor supabase={supabase} row={cur} onClose={() => setEditing(false)}
+                onSaved={r => { setRows(prev => prev.map((x, i) => i === idx ? r : x)); setEditing(false); }}
+                onDeleted={() => { setRows(prev => prev.map((x, i) => i === idx ? { ...x, deleted_at: 'now' } : x)); setEditing(false); }} />}
         </div>
     );
 }
