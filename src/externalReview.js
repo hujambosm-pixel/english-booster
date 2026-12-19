@@ -31,6 +31,7 @@ A JSON array with ONLY the records where you propose at least one change. Each e
  "family": {"new": "Verb", "why": "max 15 words"}}
 Leave out any key you don't use. Do not include records that are fine.
 If nothing needs changing, return exactly: []
+Copy every "id" EXACTLY, character by character. Give ONE answer only: a single JSON array, no second "corrected" version.
 
 The records are in the JSON array at the end of this message — read every one.
 
@@ -125,3 +126,27 @@ export function applyOps(record, ops) {
     const fam = ops.find(o => o.type === 'family'); if (fam) out.family = fam.next;
     return out;
 }
+
+/**
+ * V17.14: the answer to use from what was pasted. External AIs sometimes give two answers
+ * ("I made a mistake, use this corrected version"): the LAST JSON array is the one that counts.
+ */
+export function lastJsonArray(text, parseLoose) {
+    const t = String(text || '');
+    const fenced = [...t.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map(m => m[1].trim()).filter(Boolean);
+    const candidates = [];
+    for (const block of fenced) { try { const v = parseLoose(block); if (Array.isArray(v)) candidates.push(v); } catch (e) {} }
+    if (!candidates.length) {
+        // no fences: try every top-level [...] from the end
+        const starts = [...t.matchAll(/(^|\n)\s*\[/g)].map(m => m.index + m[0].length - 1);
+        for (let i = starts.length - 1; i >= 0 && !candidates.length; i--) {
+            try { const v = parseLoose(t.slice(starts[i])); if (Array.isArray(v)) candidates.push(v); } catch (e) {}
+        }
+    }
+    if (!candidates.length) return { parsed: parseLoose(t), answers: 1 };
+    return { parsed: candidates[candidates.length - 1], answers: candidates.length };
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** V17.14: ids that can be looked up (a mistyped id is reported, not sent to the database). */
+export function validId(id) { const s = String(id || '').trim(); return UUID.test(s) || /^\d+$/.test(s); }

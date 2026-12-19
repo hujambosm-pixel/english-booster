@@ -8,7 +8,7 @@ import MistakesPanel from './MistakesPanel.jsx' // 🆕 V17.07
 import MistakesView from './MistakesView.jsx'
 import FixIt from './FixIt.jsx' // 🆕 V17.08
 import { patternKey, dueQuery } from './mistakes.js'
-import { reviewInstructions, parseProposals, secondOpinionPrompt, applyOps } from './externalReview.js' // 🆕 V17.13
+import { reviewInstructions, parseProposals, secondOpinionPrompt, applyOps, lastJsonArray, validId } from './externalReview.js' // 🆕 V17.13
 import { lookupMeanings, enrichWord, pickSensePrompt, verifyStoredWord, measuredFrequency, FAMILIES as WORD_FAMILIES } from './wordData.js' // 🆕 V16.7
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
 import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE, buildDailyPlan, dueForecast, localDay, memoryChange } from './memory.js' // 🆕 V16.0
@@ -6054,7 +6054,7 @@ Return ONLY the JSON object.`;
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
                     if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.13', tables };
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.14', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
@@ -6386,9 +6386,9 @@ Return ONLY the JSON object.`;
 
             // Validates the pasted response against the DATABASE before anything is shown as applicable
             async function buildReviewPreview(pastedText) {
-                let parsed;
+                let parsed, answers = 1;
                 try {
-                    parsed = parseLooseJson(pastedText);
+                    ({ parsed, answers } = lastJsonArray(pastedText, parseLooseJson)); // 🆕 V17.14: the last answer counts
                 } catch (e) {
                     return { error: `Could not read that as JSON.\n\n${e.message}` };
                 }
@@ -6399,7 +6399,11 @@ Return ONLY the JSON object.`;
                     return { error: 'The response was an empty array — the reviewer found nothing to change.' };
                 }
 
+                // 🆕 V17.14: a mistyped id is set aside instead of making the whole lookup fail
+                const badIds = parsed.filter(e => e && e.id && !validId(e.id)).map(e => String(e.id));
+                parsed = parsed.filter(e => !(e && e.id && !validId(e.id)));
                 const ids = [...new Set(parsed.map(e => e && e.id).filter(Boolean))];
+                if (!ids.length) return { error: `None of the ids could be read${badIds.length ? ` (mistyped: ${badIds.join(', ')})` : ''}. Ask the AI to copy the ids exactly.` };
                 const { data: rows, error } = await supabase
                     .from('vocabulary_v4')
                     .select('id, vocabulary, synonyms, context, family, favourite')
@@ -6409,6 +6413,7 @@ Return ONLY the JSON object.`;
                 const byId = new Map((rows || []).map(r => [String(r.id), r]));
                 // 🆕 V17.13: one change per synonym, each with its reason; then a second opinion and the dictionary
                 const { items, skipped } = parseProposals(parsed, byId, FAMILIES);
+                for (const b of badIds) skipped.push({ id: b, reason: 'mistyped id (the external AI changed it) — ask it again for this word' });
                 if (!items.length) return { error: `Nothing applicable.\n\n${skipped.map(x => `${x.word || x.id}: ${x.reason}`).slice(0, 8).join('\n')}`, skipped };
                 for (const it of items) for (const o of it.ops) {
                     if (o.type === 'context' && !matchVocabularyInText(o.next, it.word).ok) o.flag = 'the new example does not seem to contain the word';
@@ -6432,7 +6437,7 @@ Return ONLY the JSON object.`;
                         for (const o of it.ops) if (o.type === 'add' && dict.has(o.term.toLowerCase())) o.dict = true;
                     } catch (e) {}
                 }));
-                return { items, changes: items.flatMap(it => it.ops), skipped, secondOpinionError };
+                return { items, changes: items.flatMap(it => it.ops), skipped, secondOpinionError, answers, badIds };
             }
 
 
@@ -8039,7 +8044,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.13</span>
+                                        English Booster <span className="version-text">v17.14</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -9322,6 +9327,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         </p>
                                         <p className="text-xs text-slate-400 mb-3">
                                             Each change has the external AI's reason. 🤝 = the app's AI agrees (ticked) · ⚠ = it disagrees (unticked) · 📖 = also in the dictionary.
+                                            {reviewPreview.answers > 1 && <span className="block text-sky-300 mt-1">ℹ The paste had {reviewPreview.answers} answers: the last one is used (usually the AI's corrected version).</span>}
+                                            {reviewPreview.badIds && reviewPreview.badIds.length > 0 && <span className="block text-orange-300 mt-1">⚠ {reviewPreview.badIds.length} id{reviewPreview.badIds.length > 1 ? 's were' : ' was'} mistyped by the AI and left out: {reviewPreview.badIds.join(', ')}</span>}
                                             {reviewPreview.secondOpinionError && <span className="text-orange-300"> Second opinion unavailable ({reviewPreview.secondOpinionError}): everything is ticked, check it yourself.</span>}
                                         </p>
                                         <div className="space-y-3 mb-4 max-h-[52vh] overflow-y-auto custom-scroll pr-1">
