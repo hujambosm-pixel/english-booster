@@ -6,7 +6,8 @@ import C1Bank, { itemsFromFile, importC1Rows } from './C1Bank.jsx' // 🆕 V17.0
 import { C1_PARTS, C1_SQL } from './keyWord.js'
 import MistakesPanel from './MistakesPanel.jsx' // 🆕 V17.07
 import MistakesView from './MistakesView.jsx'
-import { patternKey } from './mistakes.js'
+import FixIt from './FixIt.jsx' // 🆕 V17.08
+import { patternKey, dueQuery } from './mistakes.js'
 import { lookupMeanings, enrichWord, pickSensePrompt, verifyStoredWord, measuredFrequency, FAMILIES as WORD_FAMILIES } from './wordData.js' // 🆕 V16.7
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
 import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE, buildDailyPlan, dueForecast, localDay, memoryChange } from './memory.js' // 🆕 V16.0
@@ -655,6 +656,7 @@ ALTER TABLE vocabulary_v4
                 setSessionView({ type: 'complete', ran, stats, t, next: t.plan.steps[nextIdx], nextIdx, timeUp, undo, talkMistakes });
             }
             function endSession(t, undo = null, talkMistakes = null) {
+                refreshMistakesDue(); // 🆕 V17.08
                 playTone('done'); celebrate('big');
                 const tot = readSessionStore('session_totals', { ups: 0, words: 0 });
                 todayRunRef.current = false;
@@ -2472,6 +2474,14 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const [mistakesState, setMistakesState] = useState('checking'); // 🆕 V17.07
             const [mistakesAutoSave, setMistakesAutoSave] = useState(() => localStorage.getItem('mistakes_autosave') === 'on');
             const sessionMistakesRef = useRef(null); // 🆕 V17.07: Talk text in Today, shown on the screen between steps
+            const [showFixIt, setShowFixIt] = useState(false); // 🆕 V17.08
+            const [mistakesDue, setMistakesDue] = useState(0);
+            async function refreshMistakesDue() {
+                if (!supabase || mistakesState !== 'ready') return;
+                const { count } = await dueQuery(supabase).select('id', { count: 'exact', head: true });
+                setMistakesDue(count || 0);
+            }
+            useEffect(() => { refreshMistakesDue(); }, [mistakesState]);
             const [translationWords, setTranslationWords] = useState([]);
             const [translationIndex, setTranslationIndex] = useState(0);
             const [translationSpanish, setTranslationSpanish] = useState('');
@@ -2508,7 +2518,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const reviewQueueRef = useRef([]);
             const sessionUndoRef = useRef(null);
             const [showDataMenu, setShowDataMenu] = useState(false);
-            const exerciseOpen = showFlashcards || showTranslation || showLiveModal || showSelection || showGuesswork || showDictation || showWriting || showMySentence || showKeyWord;
+            const exerciseOpen = showFlashcards || showTranslation || showLiveModal || showSelection || showGuesswork || showDictation || showWriting || showMySentence || showKeyWord || showFixIt;
             const exerciseWasOpenRef = useRef(false);
             const editWasOpenRef = useRef(false);
             useEffect(() => {
@@ -5933,7 +5943,7 @@ Return ONLY the JSON object.`;
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
                     if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.07', tables };
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.08', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
@@ -7958,7 +7968,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.07</span>
+                                        English Booster <span className="version-text">v17.08</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -8170,7 +8180,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     <main className="w-full mx-auto px-3 sm:px-6 flex-1 overflow-hidden py-4 sm:py-6 flex flex-col gap-3">
                         {/* 🆕 V17.05: three separate bases */}
-                        <div className="flex gap-1 p-1 rounded-2xl bg-slate-900/80 border border-white/10 self-center max-w-full overflow-x-auto shrink-0">
+                        <div className="flex gap-1 p-1 rounded-2xl bg-slate-900/80 border border-white/10 self-center max-w-full overflow-x-auto shrink-0" onClick={refreshMistakesDue}>
                             {[['vocab', '📚', 'My vocabulary'], ['c1', '🎓', 'C1 Bank'], ['mistakes', '🩹', 'My mistakes']].map(([k, ic, label]) => (
                                 <button key={k} onClick={() => setMainView(k)}
                                     className={`px-3 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-black whitespace-nowrap transition-colors ${mainView === k ? 'bg-teal-600 text-white' : 'text-slate-300 hover:bg-white/5'}`}>{ic} {label}</button>
@@ -8179,7 +8189,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                         {mainView === 'c1' ? (
                             <div className="flex-1 min-h-0"><C1Bank supabase={supabase} state={c1State} onPractise={() => setShowKeyWord(true)} /></div>
                         ) : mainView === 'mistakes' ? (
-                            <div className="flex-1 min-h-0"><MistakesView supabase={supabase} state={mistakesState} /></div>
+                            <div className="flex-1 min-h-0"><MistakesView supabase={supabase} state={mistakesState} onPractise={() => setShowFixIt(true)} /></div>
                         ) : (
                         <div className="flex-1 min-h-0">
 
@@ -8841,6 +8851,17 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             <h3 className="text-xl font-black text-white uppercase">Writing</h3>
                                         </div>
                                         <p className="text-sm text-white/80">Write a paragraph using given vocabulary. AI evaluates grammar, spelling and style.</p>
+                                    </button>
+                                    {/* 🆕 V17.08: Fix it */}
+                                    <button
+                                        onClick={() => { setShowExercisesModal(false); if (mistakesState !== 'ready') { setMainView('mistakes'); return; } setShowFixIt(true); }}
+                                        className="group relative overflow-hidden bg-orange-600 hover:bg-orange-500 p-6 rounded-2xl text-left transition-all hover:scale-105 hover:shadow-2xl"
+                                    >
+                                        <div className="flex items-center gap-4 mb-3">
+                                            <span className="text-4xl">🩹</span>
+                                            <h3 className="text-xl font-black text-white uppercase">Fix it{mistakesDue > 0 ? ` · ${mistakesDue}` : ''}</h3>
+                                        </div>
+                                        <p className="text-sm text-white/80">Practise your saved mistakes: fix your own sentence, or use it right in a new one. They come back until they're mastered.</p>
                                     </button>
                                 </div>
                                 {/* 🆕 V17.05: Cambridge C1 — its own question bank, separate from the vocabulary list */}
@@ -11987,6 +12008,13 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     )}
 
                     {/* 🆕 V11.31: TRANSLATION EXERCISE MODAL */}
+                    {showFixIt && (
+                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-start sm:items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
+                            <div className="w-full my-2 sm:my-8">
+                                <FixIt supabase={supabase} aiAsk={aiAsk} onClose={() => { setShowFixIt(false); refreshMistakesDue(); }} />
+                            </div>
+                        </div>
+                    )}
                     {showKeyWord && (
                         <div className="fixed inset-0 bg-black/95 z-[100] flex items-start sm:items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
                             <div className="w-full my-2 sm:my-8">
@@ -13812,6 +13840,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} exercise="talk" text={v.talkMistakes.text} target={v.talkMistakes.target} />
                                         )}
                                         <div className="eb-anim space-y-2" style={{ animation: 'ebPop .4s .65s ease-out both' }}>
+                                            {mistakesDue > 0 && <button onClick={() => { closeSessionScreen(); setShowFixIt(true); }} className="w-full py-4 rounded-2xl bg-orange-700 hover:bg-orange-600 text-white font-black">🩹 Fix {mistakesDue} mistake{mistakesDue > 1 ? 's' : ''} (~{Math.max(2, Math.round(mistakesDue * 0.6))} min)</button>}
                                             {tidy.length > 0 && <button autoFocus onClick={() => startTidyUp(tidy)} className="w-full py-4 rounded-2xl bg-orange-600 hover:bg-orange-500 text-white font-black">🧹 Tidy up {tidy.length} word{tidy.length > 1 ? 's' : ''} (~{Math.max(1, Math.round(tidy.length / 2))} min)</button>}
                                             <button autoFocus={!tidy.length} onClick={() => { closeSessionScreen(); loadToday(); }} className={`w-full py-3 rounded-2xl font-black ${tidy.length ? 'bg-slate-800 hover:bg-slate-700 text-slate-200' : 'bg-teal-600 hover:bg-teal-500 text-white'}`}>{tidy.length ? 'Later — done for today' : 'Done for today'}</button>
                                             {tidy.length > 0 && <div className="text-xs text-slate-400">They stay in Today and in the "⚠ To review" filter until you check them.</div>}
@@ -13895,6 +13924,13 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     className="w-full flex items-center justify-between gap-2 p-3 rounded-xl bg-slate-800/60 border border-orange-400/30 hover:border-orange-400/70 text-sm text-orange-200 transition-colors">
                                                     <span>🧹 <b>{today.toReview.length}</b> word{today.toReview.length > 1 ? 's' : ''} to tidy up <span className="text-slate-300">· data the check flagged, or you 🚩 · ~{Math.max(1, Math.round(today.toReview.length / 2))} min</span></span>
                                                     <span className="font-black">Review ▶</span>
+                                                </button>
+                                            )}
+                                            {mistakesDue > 0 && (
+                                                <button onClick={() => { setShowToday(false); setShowFixIt(true); }}
+                                                    className="w-full flex items-center justify-between gap-2 p-3 rounded-xl bg-slate-800/60 border border-orange-400/30 hover:border-orange-400/70 text-sm text-orange-200 transition-colors">
+                                                    <span>🩹 <b>{mistakesDue}</b> mistake{mistakesDue > 1 ? 's' : ''} to fix today <span className="text-slate-300">· ~{Math.max(2, Math.round(mistakesDue * 0.6))} min</span></span>
+                                                    <span className="font-black">Fix ▶</span>
                                                 </button>
                                             )}
                                             {steps.length > 0 && (allDone ? (

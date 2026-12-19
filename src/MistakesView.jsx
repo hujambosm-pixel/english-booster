@@ -2,7 +2,7 @@
 import React, { useState, useEffect } from 'react';
 import { MISTAKES_SQL, CATEGORIES, EXERCISE_LABEL } from './mistakes.js';
 
-export default function MistakesView({ supabase, state }) {
+export default function MistakesView({ supabase, state, onPractise }) {
     const [rows, setRows] = useState([]);
     const [kind, setKind] = useState('all');
     const [cat, setCat] = useState('all');
@@ -40,6 +40,7 @@ export default function MistakesView({ supabase, state }) {
     return (
         <div className="glass-card rounded-2xl h-full overflow-y-auto custom-scroll shadow-2xl p-4 sm:p-6">
             <div className="flex flex-wrap items-center gap-2 mb-3">
+                {onPractise && <button onClick={onPractise} className="order-last sm:order-none p-2 px-4 rounded-xl text-xs font-black uppercase bg-orange-600 hover:bg-orange-500 text-white">▶ Fix it</button>}
                 <h2 className="text-lg font-black text-white mr-auto">🩹 My mistakes <span className="text-sm text-slate-400 font-bold">· ❌ {errors} · 💡 {natural}</span></h2>
                 <select value={kind} onChange={e => setKind(e.target.value)} className="p-2 rounded-xl text-xs font-bold uppercase">
                     <option value="all">❌ + 💡</option><option value="error">❌ Errors</option><option value="natural">💡 More natural</option>
@@ -51,13 +52,13 @@ export default function MistakesView({ supabase, state }) {
                     <option value="count">Most repeated</option><option value="recent">Most recent</option>
                 </select>
             </div>
-            <p className="text-xs text-slate-400 mb-3">Saved from your vocabulary exercises (My Sentence, Writing, Translation, Talk). Cambridge practice is kept apart. Practising them (🩹 Fix it) comes next.</p>
+            <p className="text-xs text-slate-400 mb-3">Saved from your vocabulary exercises (My Sentence, Writing, Translation, Talk). Cambridge practice is kept apart. Practise them with ▶ Fix it: they come back until you get them right three times on different days.</p>
             <div className="divide-y divide-white/5 rounded-xl border border-white/10">
                 {rows.map(r => (
                     <div key={r.id} className="p-3 text-sm">
                         <div className="flex items-start gap-2">
                             <button onClick={() => setOpen(open === r.id ? null : r.id)} className="flex-1 text-left">
-                                <div className="text-white"><span>{r.kind === 'natural' ? '💡' : '❌'}</span> <b>{r.pattern}</b>{r.count > 1 && <span className="ml-2 text-xs font-black px-2 py-0.5 rounded-full bg-orange-600/30 text-orange-200">×{r.count}</span>}</div>
+                                <div className="text-white"><span>{r.kind === 'natural' ? '💡' : '❌'}</span> <b>{r.pattern}</b>{r.mastered_at && <span className="ml-2 text-xs font-black px-2 py-0.5 rounded-full bg-green-600/30 text-green-200">✅ mastered</span>}{r.count > 1 && <span className="ml-2 text-xs font-black px-2 py-0.5 rounded-full bg-orange-600/30 text-orange-200">×{r.count}</span>}</div>
                                 <div className="text-xs mt-0.5"><span className="line-through text-red-300/80">{r.wrong}</span> → <span className="text-green-300 font-bold">{r.correct}</span> <span className="text-slate-400">· {r.category}</span></div>
                             </button>
                             <button onClick={() => dismiss(r)} title="Not a mistake — remove it" className="text-sm opacity-60 hover:opacity-100">✖</button>

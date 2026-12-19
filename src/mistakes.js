@@ -102,7 +102,7 @@ export async function saveMistakes(supabase, items, { sentence, exercise, wordId
         if (existing && existing.length) {
             const r = existing[0];
             // happening again: comes back for review now, and is no longer "mastered"
-            await supabase.from('mistakes').update({ count: (r.count || 1) + 1, last_seen: new Date().toISOString(), wrong: it.wrong, correct: it.correct, sentence, exercise, due: new Date().toISOString(), mastered_at: null }).eq('id', r.id);
+            await supabase.from('mistakes').update({ count: (r.count || 1) + 1, last_seen: new Date().toISOString(), wrong: it.wrong, correct: it.correct, sentence, exercise, due: new Date().toISOString(), mastered_at: null, stability: null }).eq('id', r.id); // V17.08: made again → starts over
             repeated++;
         } else {
             const { error } = await supabase.from('mistakes').insert({
@@ -124,4 +124,60 @@ export async function knownCounts(supabase, items) {
     const out = {};
     for (const r of data || []) out[r.kind + '|' + r.pattern_key] = r.count;
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// 🆕 V17.08: 🩹 Fix it — practising the saved mistakes with spaced review
+
+const DAY = 86400000;
+export const MASTERED_DAYS = 15; // three right answers in a row on different days: 3 → 7 → 15+
+
+/** Which format for this item: 'own' (fix the sentence you wrote) or 'new' (use the pattern in a new answer). */
+export function fixFormat(row) {
+    if (!row.sentence || row.sentence.length > 300) return 'new';
+    return (row.attempts || 0) % 2 === 0 ? 'own' : 'new';
+}
+
+export function newTaskPrompt(row) {
+    return `Write ONE short everyday question (max 25 words) for a Spanish-speaking C1 learner of English. The most natural answer to it should need this structure: "${row.pattern}" (correct form: "${row.correct}"; the learner once wrote "${row.wrong}").
+Do NOT mention the structure, the words "${row.correct}" or any grammar term, and don't give an example. Ask about their real life.
+Reply ONLY with JSON: {"task": "..."}`;
+}
+
+export function judgeFixPrompt(row, format, prompt, answer) {
+    return `You are a C1 English teacher checking ONE specific point.
+THE POINT: "${row.pattern}" — the learner used to write "${row.wrong}" instead of "${row.correct}".${row.kind === 'natural' ? ' (This is about sounding natural, not about being wrong.)' : ''}
+${format === 'own' ? `TASK: find and fix the mistake in their old sentence: "${prompt}"` : `TASK: answer this question: "${prompt}"`}
+LEARNER'S ANSWER: "${answer}"
+
+Judge ONLY that point:
+- "correct": the point is now handled right${format === 'new' ? ' (they used the structure correctly)' : ''}.
+- "partial": ${row.kind === 'natural' ? 'correct but still not the natural choice' : 'nearly right (e.g. right idea, small slip in the form)'}.
+- "wrong": the same mistake again, or another wrong form of it.
+- "not_used": ${format === 'own' ? 'they left that part unchanged and did not fix it' : 'they did not use the structure at all, so it cannot be judged'}.
+Other mistakes do NOT count, but mention them briefly.
+
+Reply ONLY with JSON: {"verdict": "correct|partial|wrong|not_used", "note": "max 25 words, to the learner", "model": "a correct, natural version of their answer", "other": "other mistakes, very short, or empty"}`;
+}
+
+/** New review data for a mistake after a result. */
+export function mistakeAfterResult(row, verdict, now = Date.now()) {
+    const s = Number(row.stability) || 0;
+    let next, lapse = 0;
+    if (verdict === 'correct') next = s >= 7 ? Math.max(MASTERED_DAYS, s * 2.2) : s >= 3 ? 7 : 3;
+    else if (verdict === 'partial') next = Math.max(1, s ? Math.min(s, 3) : 1);
+    else { next = 1; lapse = s ? 1 : 0; }
+    const patch = {
+        stability: Math.round(next * 10) / 10, due: new Date(now + next * DAY).toISOString(),
+        attempts: (row.attempts || 0) + 1, lapses: (row.lapses || 0) + lapse
+    };
+    patch.mastered_at = verdict === 'correct' && next >= MASTERED_DAYS ? new Date(now).toISOString() : null;
+    return patch;
+}
+
+export function endOfTodayIso() { const d = new Date(); d.setHours(23, 59, 59, 999); return d.toISOString(); }
+
+/** Mistakes due today (not mastered). */
+export function dueQuery(supabase) {
+    return supabase.from('mistakes').select('*').is('deleted_at', null).is('mastered_at', null).lte('due', endOfTodayIso());
 }
