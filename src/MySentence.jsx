@@ -8,7 +8,7 @@ const VERDICT = {
     wrong: { icon: '❌', label: 'Not used correctly', cls: 'border-red-500/50 bg-red-900/20 text-red-200' }
 };
 
-export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord, onWordChange, onClose, onEdit, onDictionary }) {
+export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord, onWordChange, onClose, onEdit, onDictionary, renderMistakes }) {
     const [idx, setIdx] = useState(0);
     const [question, setQuestion] = useState('');
     const [qLoading, setQLoading] = useState(false);
@@ -258,6 +258,7 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
                         {result.better && !pendingWrong && <div className="text-teal-200">✨ <b>Better:</b> {result.better}</div>}
                         {result.other.length > 0 && <div className="text-slate-300">📝 <b>Other notes</b> <span className="text-slate-400">(don't count):</span> {result.other.join(' · ')}</div>}
                     </div>
+                    {renderMistakes && !pendingWrong && <div key={w.id + '|' + attempt}>{renderMistakes({ text: answer.trim(), context: question, target: w.vocabulary, wordId: w.id })}</div>}
                     {pendingWrong ? (
                         <div className="grid grid-cols-2 gap-2">
                             <button onClick={acceptWrong} className="py-4 rounded-2xl bg-slate-700 hover:bg-slate-600 text-white font-black">Next word →</button>

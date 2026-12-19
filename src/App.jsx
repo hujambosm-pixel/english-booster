@@ -4,6 +4,9 @@ import MySentence from './MySentence.jsx' // 🆕 V17.02
 import KeyWord from './KeyWord.jsx' // 🆕 V17.04
 import C1Bank, { itemsFromFile, importC1Rows } from './C1Bank.jsx' // 🆕 V17.05
 import { C1_PARTS, C1_SQL } from './keyWord.js'
+import MistakesPanel from './MistakesPanel.jsx' // 🆕 V17.07
+import MistakesView from './MistakesView.jsx'
+import { patternKey } from './mistakes.js'
 import { lookupMeanings, enrichWord, pickSensePrompt, verifyStoredWord, measuredFrequency, FAMILIES as WORD_FAMILIES } from './wordData.js' // 🆕 V16.7
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
 import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE, buildDailyPlan, dueForecast, localDay, memoryChange } from './memory.js' // 🆕 V16.0
@@ -640,21 +643,22 @@ ALTER TABLE vocabulary_v4
                     }
                 }
                 const undo = sessionUndoRef.current; sessionUndoRef.current = null;
+                const talkMistakes = sessionMistakesRef.current; sessionMistakesRef.current = null; // 🆕 V17.07
                 const tot = readSessionStore('session_totals', { ups: 0, words: 0 });
                 if (finished) localStorage.setItem('session_totals', JSON.stringify({ ...tot, ups: tot.ups + ups, words: tot.words + ran.ids.length }));
                 const nextIdx = nextSessionStep(t);
                 const stats = { words: ran.ids.length, practised: idx >= 0 ? t.status[idx].practised : 0, minutes: Math.max(1, Math.round(ms / 60000)), ups, started, weak };
                 if (!finished) { setSessionView({ type: 'incomplete', ran, stats, t, nextIdx }); return; }
-                if (nextIdx === -1) { endSession(t, undo); return; }
+                if (nextIdx === -1) { endSession(t, undo, talkMistakes); return; }
                 playTone('step'); celebrate('small');
                 const timeUp = sessionElapsedMs() >= t.plan.minutes * 60000;
-                setSessionView({ type: 'complete', ran, stats, t, next: t.plan.steps[nextIdx], nextIdx, timeUp, undo });
+                setSessionView({ type: 'complete', ran, stats, t, next: t.plan.steps[nextIdx], nextIdx, timeUp, undo, talkMistakes });
             }
-            function endSession(t, undo = null) {
+            function endSession(t, undo = null, talkMistakes = null) {
                 playTone('done'); celebrate('big');
                 const tot = readSessionStore('session_totals', { ups: 0, words: 0 });
                 todayRunRef.current = false;
-                setSessionView({ type: 'end', t, minutes: Math.max(1, Math.round(sessionElapsedMs() / 60000)), ups: tot.ups, words: tot.words, undo });
+                setSessionView({ type: 'end', t, minutes: Math.max(1, Math.round(sessionElapsedMs() / 60000)), ups: tot.ups, words: tot.words, undo, talkMistakes });
             }
             function sessionContinue(step, { write = false } = {}) {
                 playTone('tap');
@@ -1386,6 +1390,13 @@ WRITTEN CHAT RULES:
                 if (myToken === liveTextTokenRef.current) setLiveStatus('text');
             }
 
+            // 🆕 V17.07: everything the learner said or wrote in Talk to me, for My mistakes
+            function talkLearnerText() {
+                const parts = liveMode === 'text'
+                    ? (liveCardsRef.current || []).flatMap(c => (c.messages || []).filter(m => m.role === 'user').map(m => m.text))
+                    : (liveTranscript || []).filter(t => t.role === 'user').map(t => t.text);
+                return parts.filter(Boolean).join(' ').slice(0, 3000);
+            }
             // 🆕 V17.01: in Today's session the app keeps the tutor on track until every word is used
             const coachRef = useRef({ wrap: false, done: false });
             function coachTutor(session, left) {
@@ -1586,7 +1597,7 @@ WRITTEN CHAT RULES:
                     setLiveEval(prev => ({ ...prev, saving: false, saved: ok, failed: items.length - ok }));
                     if (liveMode === 'voice' || voiceSwapRef.current) localStorage.setItem('talk_voice_done', localDay()); // 🆕 V16.3
                     voiceSwapRef.current = false;
-                    if (todayRunRef.current) setTimeout(() => closeLiveModal(), 900); // 🆕 V17.0: next step
+                    if (todayRunRef.current) { sessionMistakesRef.current = { text: talkLearnerText(), target: (liveWordsRef.current || []).map(w => w.vocabulary).join(', ') }; setTimeout(() => closeLiveModal(), 900); } // 🆕 V17.0: next step
                     else loadToday();
                     return;
                 }
@@ -2233,6 +2244,11 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const voiceRunningRef = useRef(false);
             const voiceRecognitionRef = useRef(null);
             const voiceScrollRef = useRef(null);
+            // 🆕 V17.07: detect the My mistakes table
+            useEffect(() => {
+                if (!supabase) return;
+                supabase.from('mistakes').select('id').limit(1).then(({ error }) => setMistakesState(error ? 'missing' : 'ready'));
+            }, [supabase]);
             // 🆕 V17.05: detect the C1 bank table
             useEffect(() => {
                 if (!supabase) return;
@@ -2453,6 +2469,9 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const [showKeyWord, setShowKeyWord] = useState(false); // 🆕 V17.05: 🔑 Key Word (Cambridge C1 bank)
             const [mainView, setMainView] = useState('vocab'); // 🆕 V17.05: vocab | c1 | mistakes
             const [c1State, setC1State] = useState('checking'); // 🆕 V17.05: is the c1_items table there?
+            const [mistakesState, setMistakesState] = useState('checking'); // 🆕 V17.07
+            const [mistakesAutoSave, setMistakesAutoSave] = useState(() => localStorage.getItem('mistakes_autosave') === 'on');
+            const sessionMistakesRef = useRef(null); // 🆕 V17.07: Talk text in Today, shown on the screen between steps
             const [translationWords, setTranslationWords] = useState([]);
             const [translationIndex, setTranslationIndex] = useState(0);
             const [translationSpanish, setTranslationSpanish] = useState('');
@@ -5913,11 +5932,12 @@ Return ONLY the JSON object.`;
                 try {
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.06', tables };
+                    if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.07', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
-                    alert(`✅ Backup saved:\n• ${tables.vocabulary_v4.length.toLocaleString()} words (all of them)` + (tables.c1_items ? `\n• ${tables.c1_items.length.toLocaleString()} C1 bank questions` : ''));
+                    alert(`✅ Backup saved:\n• ${tables.vocabulary_v4.length.toLocaleString()} words (all of them)` + (tables.c1_items ? `\n• ${tables.c1_items.length.toLocaleString()} C1 bank questions` : '') + (tables.mistakes ? `\n• ${tables.mistakes.length.toLocaleString()} saved mistakes` : ''));
                 } catch (e) { alert('❌ Backup failed: ' + (e.message || e)); }
             }
 
@@ -5946,11 +5966,13 @@ Return ONLY the JSON object.`;
                         
                         // Parse file
                         let c1Rows = null; // 🆕 V17.05
+                        let mistakeRows = null; // 🆕 V17.07
                         if (file.name.endsWith('.json')) {
                             parsedData = JSON.parse(evt.target.result);
                             // 🆕 V17.05: new backups hold several tables; old ones are just the word list
                             if (parsedData && !Array.isArray(parsedData) && parsedData.tables) {
                                 c1Rows = parsedData.tables.c1_items || null;
+                                mistakeRows = parsedData.tables.mistakes || null;
                                 parsedData = parsedData.tables.vocabulary_v4 || [];
                             } else if (parsedData && !Array.isArray(parsedData) && parsedData.items) {
                                 alert('This file holds C1 bank questions. Import it from 🎓 C1 Bank → 📥 Import questions.');
@@ -6083,6 +6105,21 @@ Return ONLY the JSON object.`;
                             else {
                                 const r = await importC1Rows(supabase, itemsFromFile(c1Rows));
                                 c1Msg = `\n• ${r.added.toLocaleString()} C1 bank questions restored${r.skipped ? ` (${r.skipped} were already there)` : ''}`;
+                            }
+                        }
+                        // 🆕 V17.07: saved mistakes (a pattern already in the list is not duplicated)
+                        if (mistakeRows && mistakeRows.length) {
+                            if (mistakesState !== 'ready') c1Msg += `\n⚠ ${mistakeRows.length} saved mistakes were not restored: create the My mistakes table first (🩹 My mistakes shows the SQL), then import again.`;
+                            else {
+                                const { data: have } = await supabase.from('mistakes').select('kind, pattern_key').limit(10000);
+                                const seen = new Set((have || []).map(r => r.kind + '|' + r.pattern_key));
+                                const fresh = mistakeRows.filter(r => r.pattern && !seen.has((r.kind || 'error') + '|' + (r.pattern_key || patternKey(r.pattern))))
+                                    .map(({ id, ...r }) => ({ ...r, pattern_key: r.pattern_key || patternKey(r.pattern) }));
+                                for (let i = 0; i < fresh.length; i += 200) {
+                                    const { error } = await supabase.from('mistakes').insert(fresh.slice(i, i + 200));
+                                    if (error) throw error;
+                                }
+                                c1Msg += `\n• ${fresh.length.toLocaleString()} saved mistakes restored`;
                             }
                         }
                         alert(`✅ Sync Complete!\n• ${finalUpload.length.toLocaleString()} words` + c1Msg);
@@ -7921,7 +7958,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.06</span>
+                                        English Booster <span className="version-text">v17.07</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -8142,11 +8179,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                         {mainView === 'c1' ? (
                             <div className="flex-1 min-h-0"><C1Bank supabase={supabase} state={c1State} onPractise={() => setShowKeyWord(true)} /></div>
                         ) : mainView === 'mistakes' ? (
-                            <div className="glass-card rounded-2xl p-6 max-w-2xl mx-auto text-center space-y-2">
-                                <div className="text-5xl">🩹</div>
-                                <h2 className="text-xl font-black text-white">My mistakes — next version</h2>
-                                <p className="text-sm text-slate-300">Here you'll see the grammar, prepositions and collocations you get wrong in the exercises, with how many times, and you'll practise them until they're fixed.</p>
-                            </div>
+                            <div className="flex-1 min-h-0"><MistakesView supabase={supabase} state={mistakesState} /></div>
                         ) : (
                         <div className="flex-1 min-h-0">
 
@@ -8458,6 +8491,10 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 </label>
                                             </div>
                                         )}
+                                        <label className="flex items-start gap-2 text-xs text-slate-300 mt-3 cursor-pointer">
+                                            <input type="checkbox" checked={mistakesAutoSave} onChange={e => { setMistakesAutoSave(e.target.checked); localStorage.setItem('mistakes_autosave', e.target.checked ? 'on' : 'off'); }} className="mt-0.5" />
+                                            <span>🩹 Save clear errors (❌) to My mistakes automatically. <span className="text-slate-400">Off: you choose in each correction. 💡 "more natural" suggestions are always your choice.</span></span>
+                                        </label>
                                         <label className="block text-xs text-slate-300 mt-3">About me <span className="text-slate-400">(optional — used by 💬 My Sentence to ask about your real life)</span>
                                             <textarea value={aboutMe} rows={3} onChange={e => { setAboutMe(e.target.value); localStorage.setItem('about_me', e.target.value); }}
                                                 placeholder="e.g. what you do for work, where you live, family, hobbies, plans…"
@@ -11970,6 +12007,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     onClose={() => { setShowMySentence(false); setMySentenceWords([]); if (!todayRunRef.current) setShowExercisesModal(true); }}
                                     onEdit={w => { setEditingWord(w); setOriginalEditData({ ...w }); setShowAddModal(true); }}
                                     onDictionary={word => { setSelectedWordForDict(word); setShowDictionaryModal(true); }}
+                                    renderMistakes={p => <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} exercise="my_sentence" {...p} />}
                                 />
                             </div>
                         </div>
@@ -12339,6 +12377,9 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 })()}
                                             </div>
                                         )}
+                                        {/* 🆕 V17.07 */}
+                                        {translationAIResult && <MistakesPanel key={'tr' + translationIndex + '|' + translationInput} supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} exercise="translation"
+                                            text={translationInput} context={translationSpanish} target={translationWords[translationIndex] && translationWords[translationIndex].vocabulary} wordId={translationWords[translationIndex] && translationWords[translationIndex].id} />}
                                         
                                         {/* Next button */}
                                         <div className="mt-6">
@@ -12636,6 +12677,10 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 </div>
                                             </div>
                                         )}
+
+                                        {/* 🆕 V17.07 */}
+                                        <div className="mb-6"><MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} exercise="writing"
+                                            text={writingText} target={(writingWords || []).map(w => w.vocabulary).join(', ')} /></div>
 
                                         {/* Action buttons */}
                                         <div className="flex gap-3">
@@ -13304,6 +13349,9 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         );
                                                     })}
                                                 </div>
+                                                {/* 🆕 V17.07 */}
+                                                {!todayRunRef.current && <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} exercise="talk"
+                                                    text={talkLearnerText()} target={(liveWordsRef.current || []).map(w => w.vocabulary).join(', ')} />}
                                                 {liveEval.saved !== undefined ? (
                                                     <div className="flex flex-col gap-3">
                                                         <div className="p-3 rounded-xl text-sm bg-green-900/30 border border-green-500/40 text-green-300 text-center">
@@ -13692,6 +13740,9 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 })}
                                             </div>
                                         )}
+                                        {v.talkMistakes && v.talkMistakes.text && (
+                                            <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} exercise="talk" text={v.talkMistakes.text} target={v.talkMistakes.target} />
+                                        )}
                                         {ok && v.timeUp && (
                                             <div className="eb-anim p-4 rounded-2xl bg-orange-900/30 border border-orange-500/40 text-orange-100" style={{ animation: 'ebPop .4s .3s ease-out both' }}>
                                                 <div className="font-black">⏱ {v.t.plan.minutes} min reached</div>
@@ -13757,6 +13808,9 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             <span className="inline-block text-4xl" style={{ animation: 'ebFlame 1.2s ease-in-out infinite' }}>🔥</span>
                                             <div className="font-black text-white text-xl">{v.t.streak} day{v.t.streak === 1 ? '' : 's'} in a row</div>
                                         </div>
+                                        {v.talkMistakes && v.talkMistakes.text && (
+                                            <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} exercise="talk" text={v.talkMistakes.text} target={v.talkMistakes.target} />
+                                        )}
                                         <div className="eb-anim space-y-2" style={{ animation: 'ebPop .4s .65s ease-out both' }}>
                                             {tidy.length > 0 && <button autoFocus onClick={() => startTidyUp(tidy)} className="w-full py-4 rounded-2xl bg-orange-600 hover:bg-orange-500 text-white font-black">🧹 Tidy up {tidy.length} word{tidy.length > 1 ? 's' : ''} (~{Math.max(1, Math.round(tidy.length / 2))} min)</button>}
                                             <button autoFocus={!tidy.length} onClick={() => { closeSessionScreen(); loadToday(); }} className={`w-full py-3 rounded-2xl font-black ${tidy.length ? 'bg-slate-800 hover:bg-slate-700 text-slate-200' : 'bg-teal-600 hover:bg-teal-500 text-white'}`}>{tidy.length ? 'Later — done for today' : 'Done for today'}</button>
