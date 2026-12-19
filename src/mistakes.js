@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS mistakes (
   explanation text,
   sentence text,                           -- the sentence where it happened
   exercise text,                           -- my_sentence, writing, translation, talk
-  word_id bigint,                          -- the vocabulary word being practised, if any
+  word_id text,                            -- the vocabulary word being practised, if any (uuid)
   count integer NOT NULL DEFAULT 1,        -- times it has happened
   stability real, due timestamptz, lapses integer NOT NULL DEFAULT 0, attempts integer NOT NULL DEFAULT 0,
   mastered_at timestamptz,
@@ -48,9 +48,16 @@ export function extractPrompt({ text, context, exercise, target }) {
     return `You are an experienced C1 English teacher reviewing what a Spanish-speaking learner wrote or said.
 ${context ? `CONTEXT (what they were answering or translating): "${context}"\n` : ''}${target ? `Target expression they were practising: "${target}"\n` : ''}LEARNER'S ENGLISH: "${text}"
 
-List the problems worth learning from, of TWO kinds:
-- "error": it is wrong (grammar, preposition, collocation, word form, word choice, spelling).
-- "natural": it is correct, but a native speaker would CLEARLY say it differently (unnatural collocation, wrong register, structure translated from Spanish, overly basic word where C1 needs a precise one). Do NOT include mere alternatives that are just as good.
+List only LANGUAGE problems worth learning from, of TWO kinds:
+- "error": a careful Cambridge examiner would mark it WRONG (grammar, preposition, collocation, word form, word choice, spelling).
+- "natural": it is grammatically correct, but a native speaker would CLEARLY and almost always say it differently (e.g. "less fast" → "slower", "make a photo" → "take a photo", a structure translated from Spanish). A simple but correct word is NOT a problem: "helps visitors (to) move" is fine English and must NOT be listed. Do not list mere alternatives or "more formal" versions.
+
+STRICT RULES:
+- Do NOT list problems of meaning, logic or content (saying something odd or untrue is not a language mistake).
+- Do NOT judge whether the target expression${target ? ` "${target}"` : ''} was used with the right MEANING — that is assessed separately. You MAY list a grammar/spelling slip in its form (e.g. missing -s).
+- "wrong" and "correct" are the MINIMAL words that change (max 5 words each), never a whole sentence rewrite.
+- "pattern" must be a GENERAL rule that applies to other sentences too, not about this sentence: "3rd person singular -s", "comparative of short adjectives: slower, not less fast", "depend on", "regret + -ing", "take a photo".
+- Classify honestly: "less fast" is not a grammar error, it is "natural" (unnatural comparative).
 
 Ignore completely: capital letters, final punctuation, missing accents, British/American variants, and anything in the CONTEXT.
 For each problem, say if it is SYSTEMATIC (shows a rule or usage the learner doesn't master) or a SLIP (an obvious typing mistake, a missing or repeated letter/word that the learner clearly knows).
@@ -65,7 +72,7 @@ Reply ONLY with JSON:
  * Code filter on the AI list. Returns { candidates, slips }.
  * candidates get `checked` = saved by default (clear systematic errors only; 💡 are always the learner's call).
  */
-export function filterItems(raw, text) {
+export function filterItems(raw, text, target = '') {
     const list = Array.isArray(raw && raw.items) ? raw.items : [];
     const t = ' ' + norm(text) + ' ';
     const candidates = [], slips = [];
@@ -78,8 +85,12 @@ export function filterItems(raw, text) {
         const nw = norm(wrong), nc = norm(correct);
         if (nw === nc) continue;                                   // only case / punctuation / accents
         if (!t.includes(' ' + nw + ' ') && !t.includes(nw)) continue; // the AI quoted something the learner didn't write
+        if (nw.split(' ').length > 6 || nc.split(' ').length > 8) continue;   // V17.10: a sentence rewrite is not a learnable mistake
         const key = kind + '|' + patternKey(pattern);
         if (seen.has(key)) continue; seen.add(key);
+        // V17.10: the meaning of the target expression is judged by the exercise, not here (form slips still count)
+        const nt = norm(target);
+        if (nt && nt.split(' ').every(x => nw.includes(x)) && !['grammar', 'spelling', 'word form'].includes(it.category)) continue;
         const item = {
             kind, category: CATEGORIES.includes(it.category) ? it.category : (kind === 'natural' ? 'word choice' : 'grammar'),
             wrong, correct, pattern, explanation: String(it.explanation || '').trim(), clear: it.clear !== false
@@ -107,7 +118,7 @@ export async function saveMistakes(supabase, items, { sentence, exercise, wordId
         } else {
             const { error } = await supabase.from('mistakes').insert({
                 kind: it.kind, category: it.category, pattern: it.pattern, pattern_key: pk, wrong: it.wrong, correct: it.correct,
-                explanation: it.explanation, sentence, exercise, word_id: wordId || null, due: new Date().toISOString()
+                explanation: it.explanation, sentence, exercise, due: new Date().toISOString() // V17.10: no word_id (the word ids are UUIDs; the first table had a number column)
             });
             if (error) throw error;
             added++;

@@ -111,7 +111,29 @@ export function cleanJudgement(w, raw) {
 export function answerUsesItem(w, answer) {
     const m = buildMatcher(w.vocabulary);
     if (!m) return true; // cannot be checked reliably: let the AI decide
-    return m.test(' ' + normaliseText(answer) + ' ');
+    if (m.test(' ' + normaliseText(answer) + ' ')) return true;
+    return !!typoOfItem(w, answer);
+}
+
+function lev(a, b) {
+    const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+    for (let j = 1; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+        d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    return d[a.length][b.length];
+}
+/** V17.10: the item written with a small spelling slip ("supassed" for "surpassed"). Returns the misspelt word, or null. */
+export function typoOfItem(w, answer) {
+    const target = normaliseText(w.vocabulary).split(' ').filter(Boolean);
+    if (target.length !== 1 || target[0].length < 5) return null; // multi-word items: the matcher already allows inflections
+    const base = target[0];
+    for (const tok of normaliseText(answer).split(' ')) {
+        if (tok.length < 4) continue;
+        for (const form of [base, base + 's', base + 'es', base + 'ed', base + 'd', base + 'ing', base.replace(/e$/, '') + 'ing']) {
+            if (Math.abs(tok.length - form.length) <= 2 && lev(tok, form) === 1) return tok;
+        }
+    }
+    return null;
 }
 
 /**

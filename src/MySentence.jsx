@@ -1,6 +1,6 @@
 // 🆕 V17.02: 💬 My Sentence — answer a personal question with your own sentence using the target item
 import React, { useState, useEffect, useRef } from 'react';
-import { situationPrompt, leakReviewPrompt, meaningPrompt, judgeSentencePrompt, cleanJudgement, leaksMeaning, answerUsesItem, evidenceFor, synonymList } from './mySentence.js';
+import { typoOfItem, situationPrompt, leakReviewPrompt, meaningPrompt, judgeSentencePrompt, cleanJudgement, leaksMeaning, answerUsesItem, evidenceFor, synonymList } from './mySentence.js';
 
 const VERDICT = {
     correct: { icon: '✅', label: 'Used correctly · sounds natural', cls: 'border-green-500/50 bg-green-900/20 text-green-200' },
@@ -118,7 +118,8 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
             setWarn(`"${w.vocabulary}" isn't in your answer yet. Use it (any form) and check again.`);
             return;
         }
-        setWarn(''); setChecking(true);
+        const slip = typoOfItem(w, text); // V17.10: small spelling slip in the target — accepted, but pointed out
+        setWarn(slip && !new RegExp(`\\b${w.vocabulary}`, 'i').test(text) ? `Spelling: "${slip}" — the word is "${w.vocabulary}" (accepted, checking…)` : ''); setChecking(true);
         try {
             const j = cleanJudgement(w, await aiAsk(judgeSentencePrompt(w, question, text)));
             if (!j) throw new Error('bad judgement');

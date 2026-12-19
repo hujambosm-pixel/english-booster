@@ -16,7 +16,7 @@ export default function MistakesPanel({ supabase, aiAsk, text, context, exercise
         (async () => {
             try {
                 const raw = await aiAsk(extractPrompt({ text, context, exercise, target }));
-                const { candidates, slips: sl } = filterItems(raw, text);
+                const { candidates, slips: sl } = filterItems(raw, text, target);
                 if (!alive) return;
                 const kn = await knownCounts(supabase, [...candidates, ...sl]);
                 if (!alive) return;
@@ -58,9 +58,9 @@ export default function MistakesPanel({ supabase, aiAsk, text, context, exercise
             <label key={i} className={`flex items-start gap-2 p-2 rounded-lg ${it.saved ? 'opacity-60' : 'hover:bg-white/5 cursor-pointer'}`}>
                 <input type="checkbox" checked={!!it.checked || !!it.saved} disabled={!!it.saved} onChange={() => toggle(list, setList, i)} className="mt-1" />
                 <span className="flex-1 text-sm">
-                    <span>{it.kind === 'natural' ? '💡' : '❌'} </span>
-                    <span className="line-through text-red-300/80">{it.wrong}</span> → <b className="text-green-300">{it.correct}</b>
+                    <span>{it.kind === 'natural' ? '💡' : '❌'} </span><b className="text-white">{it.pattern}</b>
                     <span className="text-xs text-slate-400"> · {it.category}{!it.clear ? ' · doubtful' : ''}</span>
+                    <span className="block text-xs mt-0.5"><span className="line-through text-red-300/80">{it.wrong}</span> → <b className="text-green-300">{it.correct}</b></span>
                     {n ? <span className="text-xs text-orange-300"> · ↺ already in your list ×{n}</span> : null}
                     {it.saved && <span className="text-xs text-green-300"> · saved</span>}
                     {it.explanation && <span className="block text-xs text-slate-300 mt-0.5">{it.explanation}</span>}
