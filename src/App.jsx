@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V15.05
+import MySentence from './MySentence.jsx' // 🆕 V17.02
 import { lookupMeanings, enrichWord, pickSensePrompt, verifyStoredWord, measuredFrequency, FAMILIES as WORD_FAMILIES } from './wordData.js' // 🆕 V16.7
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
 import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE, buildDailyPlan, dueForecast, localDay } from './memory.js' // 🆕 V16.0
@@ -529,6 +530,7 @@ ALTER TABLE vocabulary_v4
 
             // 🆕 V16.3: run one step of today's session with exactly its words
             async function startTodayStep(step) {
+                if (step.key === 'produce' && step.exercise === 'translation') step = { ...step, exercise: 'mysentence' }; // 🆕 V17.02
                 todayRunRef.current = true;
                 todayStepRef.current = step;
                 clearTimeout(todayAutoRef.current);
@@ -579,6 +581,31 @@ ALTER TABLE vocabulary_v4
                 await supabase.from('vocabulary_v4').update(cols).eq('id', id);
                 setSessionView(v => v && v.undo ? { ...v, undo: { ...v.undo, undone: [...(v.undo.undone || []), id] } } : v);
                 playTone('tap');
+            }
+            // 🆕 V17.02: My Sentence results. In Today a copy is kept first, so each one can be undone
+            async function recordMySentence(word, ev, info) {
+                if (todayRunRef.current && supabase) {
+                    try {
+                        const u = sessionUndoRef.current || (sessionUndoRef.current = { snap: {}, results: [] });
+                        if (!u.snap[word.id]) {
+                            const { data } = await supabase.from('vocabulary_v4').select(`id, difficulty, ${MEMORY_COLUMNS}`).eq('id', word.id).single();
+                            if (data) u.snap[word.id] = data;
+                        }
+                        u.results = u.results.filter(r => r.id !== word.id).concat([{ id: word.id, vocabulary: word.vocabulary, verdict: info.verdict, good: info.good, note: info.note || '' }]);
+                    } catch (e) { console.warn('[My Sentence] undo copy failed', e); }
+                }
+                await recordEvidence(word, 'produce', ev.success, null, ev.weight);
+            }
+            async function loadMySentence() {
+                try {
+                    const cols = 'id, vocabulary, synonyms, context, family, difficulty, favourite, last_practiced_date' + (memoryState === 'ready' ? ', ' + MEMORY_COLUMNS : '');
+                    const { data, error } = await practiceQuery('current', cols).limit(300);
+                    if (error) throw error;
+                    const list = (data || []).filter(w => w.vocabulary && !/[/()]/.test(w.vocabulary))
+                        .map(w => ({ w, s: smartScore(w) })).sort((a, b) => b.s - a.s).slice(0, 8).map(x => x.w);
+                    if (!list.length) { alert('No words to practise with the current filters.'); setShowExercisesModal(true); return; }
+                    await launchExerciseWithWords('mysentence', list);
+                } catch (e) { alert('Could not load words: ' + (e.message || e)); }
             }
             async function sessionStepEnded() {
                 stopAllAudio();
@@ -634,7 +661,7 @@ ALTER TABLE vocabulary_v4
                 closeSessionStepClock();
                 todayRunRef.current = false;
                 autoStartLiveRef.current = false;
-                setShowFlashcards(false); setShowTranslation(false); setShowSelection(false); setShowGuesswork(false); setShowDictation(false); setShowWriting(false);
+                setShowFlashcards(false); setShowTranslation(false); setShowSelection(false); setShowGuesswork(false); setShowDictation(false); setShowWriting(false); setShowMySentence(false);
                 if (showLiveModal) closeLiveModal();
                 setSessionOn(false); setSessionView(null);
                 setTimeout(() => { sessionPausingRef.current = false; loadToday(); }, 400);
@@ -645,6 +672,7 @@ ALTER TABLE vocabulary_v4
             function currentSessionWord() {
                 if (showFlashcards) return flashcardWords[flashcardIndex];
                 if (showTranslation) return translationWords[translationIndex];
+                if (showMySentence) return mySentenceWord;
                 return null;
             }
             async function flagWord(w) {
@@ -2221,13 +2249,13 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             }, [supabase]);
 
             // 🆕 V16.0: the one place where exercises report what happened. The level is derived here.
-            async function recordEvidence(word, kind, success, extra) {
+            async function recordEvidence(word, kind, success, extra, weight = 1) {
                 if (memoryState !== 'ready' || !supabase || !word || !word.id) return null;
                 try {
                     const { data } = await supabase.from('vocabulary_v4')
                         .select(`id, difficulty, last_practiced_date, ${MEMORY_COLUMNS}${verifyReady ? ', verify_status' : ''}`).eq('id', word.id).single();
                     const current = data || word;
-                    const patch = { ...applyEvidence(current, kind, success), ...(extra ? extra(current) : {}) };
+                    const patch = { ...applyEvidence(current, kind, success, Date.now(), weight), ...(extra ? extra(current) : {}) };
                     const { error } = await supabase.from('vocabulary_v4').update(patch).eq('id', word.id);
                     if (error) { console.warn('[Memory] update failed', error); return null; }
                     setWords(prev => prev.map(w => w.id === word.id ? { ...w, ...patch } : w));
@@ -2399,6 +2427,11 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             
             // 🆕 V11.31: Translation exercise states
             const [showTranslation, setShowTranslation] = useState(false);
+            // 🆕 V17.02: My Sentence
+            const [showMySentence, setShowMySentence] = useState(false);
+            const [mySentenceWords, setMySentenceWords] = useState([]);
+            const [mySentenceWord, setMySentenceWord] = useState(null);
+            const [aboutMe, setAboutMe] = useState(() => localStorage.getItem('about_me') || '');
             const [translationWords, setTranslationWords] = useState([]);
             const [translationIndex, setTranslationIndex] = useState(0);
             const [translationSpanish, setTranslationSpanish] = useState('');
@@ -2435,7 +2468,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const reviewQueueRef = useRef([]);
             const sessionUndoRef = useRef(null);
             const [showDataMenu, setShowDataMenu] = useState(false);
-            const exerciseOpen = showFlashcards || showTranslation || showLiveModal || showSelection || showGuesswork || showDictation || showWriting;
+            const exerciseOpen = showFlashcards || showTranslation || showLiveModal || showSelection || showGuesswork || showDictation || showWriting || showMySentence;
             const exerciseWasOpenRef = useRef(false);
             const editWasOpenRef = useRef(false);
             useEffect(() => {
@@ -4337,6 +4370,11 @@ Return ONLY valid JSON, no explanation.` }],
                         setShowGuesswork(true);
                         break;
                         
+                    case 'mysentence': // 🆕 V17.02
+                        setMySentenceWords(sortedWords.filter(w => w && w.vocabulary));
+                        setShowMySentence(true);
+                        break;
+
                     case 'translation':
                         setTranslationWords(sortedWords);
                         setTranslationIndex(0);
@@ -7797,7 +7835,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.01</span>
+                                        English Booster <span className="version-text">v17.02</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -8315,6 +8353,11 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 </label>
                                             </div>
                                         )}
+                                        <label className="block text-xs text-slate-300 mt-3">About me <span className="text-slate-400">(optional — used by 💬 My Sentence to ask about your real life)</span>
+                                            <textarea value={aboutMe} rows={3} onChange={e => { setAboutMe(e.target.value); localStorage.setItem('about_me', e.target.value); }}
+                                                placeholder="e.g. what you do for work, where you live, family, hobbies, plans…"
+                                                className="w-full mt-1 p-2 rounded-lg text-sm bg-slate-900 border border-white/10 text-white" />
+                                        </label>
                                         {memoryState === 'ready' && <p className="text-xs text-green-400 mt-2">✓ Active — every exercise updates your memory and levels.{memoryMigrated ? ` ${memoryMigrated} words moved from the old levels.` : ''}</p>}
                                         {memoryState === 'checking' && <p className="text-xs text-slate-400 mt-2">Checking…</p>}
                                         {memoryState === 'ready' && !verifyReady && (
@@ -8617,6 +8660,21 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         <p className="text-sm text-white/80">Write sentences using vocabulary words. AI evaluates your guesswork.</p>
                                     </button>
                                     
+                                    {/* 🆕 V17.02: My Sentence */}
+                                    <button
+                                        onClick={() => {
+                                            setShowExercisesModal(false);
+                                            loadMySentence();
+                                        }}
+                                        className="group relative overflow-hidden bg-teal-600 hover:bg-teal-500 p-6 rounded-2xl text-left transition-all hover:scale-105 hover:shadow-2xl"
+                                    >
+                                        <div className="flex items-center gap-4 mb-3">
+                                            <span className="text-4xl">💬</span>
+                                            <h3 className="text-xl font-black text-white uppercase">My Sentence</h3>
+                                        </div>
+                                        <p className="text-sm text-white/80">Answer a question about your life with your own sentence, using the word. Uses the current list filters.</p>
+                                    </button>
+
                                     {/* Translation */}
                                     <button
                                         onClick={() => {
@@ -11776,6 +11834,23 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     )}
 
                     {/* 🆕 V11.31: TRANSLATION EXERCISE MODAL */}
+                    {showMySentence && mySentenceWords.length > 0 && (
+                        <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-start sm:items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto`}>
+                            <div className="w-full my-2 sm:my-8">
+                                <MySentence
+                                    words={mySentenceWords}
+                                    aiAsk={aiAsk}
+                                    aboutMe={aboutMe}
+                                    inSession={sessionOn && todayRunRef.current}
+                                    onRecord={recordMySentence}
+                                    onWordChange={setMySentenceWord}
+                                    onClose={() => { setShowMySentence(false); setMySentenceWords([]); if (!todayRunRef.current) setShowExercisesModal(true); }}
+                                    onEdit={w => { setEditingWord(w); setOriginalEditData({ ...w }); setShowAddModal(true); }}
+                                    onDictionary={word => { setSelectedWordForDict(word); setShowDictionaryModal(true); }}
+                                />
+                            </div>
+                        </div>
+                    )}
                     {showTranslation && translationWords.length > 0 && (
                         <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-center justify-center p-2 sm:p-4 backdrop-blur-md overflow-y-auto`}>
                             <div className="w-full max-w-4xl my-2 sm:my-8">
@@ -13463,7 +13538,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             {(sessionView.type === 'complete' || sessionView.type === 'incomplete') && (() => {
                                 const v = sessionView, ok = v.type === 'complete';
                                 const nextStep = ok ? v.next : (v.nextIdx >= 0 ? v.t.plan.steps[v.nextIdx] : null);
-                                const help = { recognise: 'Flashcards: do you know what it means?', recall: 'Writing chat: work the word out from clues.', produce: 'Translation: use it in a full sentence.', use: 'A short voice conversation with today\'s words.' };
+                                const help = { recognise: 'Flashcards: do you know what it means?', recall: 'Writing chat: work the word out from clues.', produce: 'My Sentence: answer a question about your life using the word.', use: 'A short voice conversation with today\'s words.' };
                                 const est = st => Math.max(1, Math.round(st.ids.length * ({ recognise: 0.3, recall: 1.5, produce: 2 }[st.key] || 0) + (st.key === 'use' ? 5 : 0)));
                                 return (
                                     <div className="w-full max-w-md space-y-5 text-center">

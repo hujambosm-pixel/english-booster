@@ -82,9 +82,12 @@ function grow(stability, due, ev, now) {
  * Apply one piece of evidence. Returns the fields to save (and the derived level).
  * kind: 'recognize' | 'recall' | 'produce' | 'spontaneous';  success: boolean
  */
-export function applyEvidence(w, kind, success, now = Date.now()) {
-    const ev = EVIDENCE[kind];
-    if (!ev) throw new Error('Unknown evidence ' + kind);
+export function applyEvidence(w, kind, success, now = Date.now(), weight = 1) {
+    const base = EVIDENCE[kind];
+    if (!base) throw new Error('Unknown evidence ' + kind);
+    // V17.02: a weaker success (with a hint, clumsy use, second attempt) grows the memory less
+    const wt = Math.min(1, Math.max(0.2, Number(weight) || 1));
+    const ev = wt === 1 ? base : { ...base, first: Math.max(1, Math.round(base.first * wt)), mult: 1 + (base.mult - 1) * wt };
     // words still on the old system start from their old level
     const start = hasMemory(w) ? {} : (initFromLegacy(w, now) || {});
     const cur = { ...w, ...start };
@@ -209,7 +212,7 @@ export function buildDailyPlan(words, newCandidates, { minutes = 20, newPerDay =
     const recall = [], produce = [], recognise = [];
     for (const w of prodDue) {
         // weak production memory → recall it first; strong → use it in a full sentence (needs an example)
-        const strong = (Number(w.prod_stability) || 0) >= 7 && w.context;
+        const strong = (Number(w.prod_stability) || 0) >= 7; // V17.02: My Sentence needs no example
         const cost = strong ? COST.produce : COST.recall;
         if (budget - cost < 0) break;
         budget -= cost;
@@ -224,7 +227,7 @@ export function buildDailyPlan(words, newCandidates, { minutes = 20, newPerDay =
     const steps = [
         { key: 'recognise', exercise: 'flashcard', title: 'Recognise', icon: '👀', ids: [...recognise, ...fresh].map(w => w.id), newIds: fresh.map(w => w.id) },
         { key: 'recall', exercise: 'talk-text', title: 'Recall', icon: '🧩', ids: recall.map(w => w.id) },
-        { key: 'produce', exercise: 'translation', title: 'Produce', icon: '✍️', ids: produce.map(w => w.id) },
+        { key: 'produce', exercise: 'mysentence', title: 'Produce', icon: '✍️', ids: produce.map(w => w.id) },
         { key: 'use', exercise: 'talk-voice', title: 'Use it in conversation', icon: '🎙️', ids: useConversation ? [...recall, ...produce, ...recognise].slice(0, 8).map(w => w.id) : [] }
     ].filter(s => s.ids.length);
 
