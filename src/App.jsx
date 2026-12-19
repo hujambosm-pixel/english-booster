@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V15.05
 import MySentence from './MySentence.jsx' // 🆕 V17.02
+import KeyWord from './KeyWord.jsx' // 🆕 V17.04
+import { GOOD_FAMILIES as KEYWORD_FAMILIES } from './keyWord.js'
 import { lookupMeanings, enrichWord, pickSensePrompt, verifyStoredWord, measuredFrequency, FAMILIES as WORD_FAMILIES } from './wordData.js' // 🆕 V16.7
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
 import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE, buildDailyPlan, dueForecast, localDay, memoryChange } from './memory.js' // 🆕 V16.0
@@ -598,6 +600,24 @@ ALTER TABLE vocabulary_v4
                 const change = res && res._change || '';
                 if (todayRunRef.current && sessionUndoRef.current) sessionUndoRef.current.results = sessionUndoRef.current.results.map(r => r.id === word.id ? { ...r, change } : r);
                 return change;
+            }
+            // 🆕 V17.04: 🔑 Key Word (free practice only). Phrasal verbs, idioms, chunks and verbs first.
+            async function loadKeyWord() {
+                try {
+                    const cols = 'id, vocabulary, synonyms, context, family, difficulty, favourite, last_practiced_date' + (memoryState === 'ready' ? ', ' + MEMORY_COLUMNS : '');
+                    const { data, error } = await practiceQuery('current', cols).limit(400);
+                    if (error) throw error;
+                    const usable = (data || []).filter(w => w.vocabulary && !/[/()]/.test(w.vocabulary));
+                    const rank = w => (KEYWORD_FAMILIES.includes(w.family) ? 10 : 0) + smartScore(w);
+                    const pool = usable.map(w => ({ w, s: rank(w) })).sort((a, b) => b.s - a.s).slice(0, 18).map(x => x.w);
+                    if (!pool.length) { alert('No words to practise with the current filters.'); setShowExercisesModal(true); return; }
+                    queueVerify(pool);
+                    setKeyWordPool(pool);
+                } catch (e) { alert('Could not load words: ' + (e.message || e)); }
+            }
+            async function recordKeyWord(word, ev) {
+                const res = await recordEvidence(word, 'recall', ev.success, null, ev.weight);
+                return res && res._change || '';
             }
             async function loadMySentence() {
                 try {
@@ -2435,6 +2455,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const [mySentenceWords, setMySentenceWords] = useState([]);
             const [mySentenceWord, setMySentenceWord] = useState(null);
             const [aboutMe, setAboutMe] = useState(() => localStorage.getItem('about_me') || '');
+            const [keyWordPool, setKeyWordPool] = useState(null); // 🆕 V17.04: words for 🔑 Key Word
             const [translationWords, setTranslationWords] = useState([]);
             const [translationIndex, setTranslationIndex] = useState(0);
             const [translationSpanish, setTranslationSpanish] = useState('');
@@ -2471,7 +2492,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const reviewQueueRef = useRef([]);
             const sessionUndoRef = useRef(null);
             const [showDataMenu, setShowDataMenu] = useState(false);
-            const exerciseOpen = showFlashcards || showTranslation || showLiveModal || showSelection || showGuesswork || showDictation || showWriting || showMySentence;
+            const exerciseOpen = showFlashcards || showTranslation || showLiveModal || showSelection || showGuesswork || showDictation || showWriting || showMySentence || !!keyWordPool;
             const exerciseWasOpenRef = useRef(false);
             const editWasOpenRef = useRef(false);
             useEffect(() => {
@@ -7864,7 +7885,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.03</span>
+                                        English Booster <span className="version-text">v17.04</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -8684,6 +8705,21 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         <p className="text-sm text-white/80">Write sentences using vocabulary words. AI evaluates your guesswork.</p>
                                     </button>
                                     
+                                    {/* 🆕 V17.04: Key Word */}
+                                    <button
+                                        onClick={() => {
+                                            setShowExercisesModal(false);
+                                            loadKeyWord();
+                                        }}
+                                        className="group relative overflow-hidden bg-amber-600 hover:bg-amber-500 p-6 rounded-2xl text-left transition-all hover:scale-105 hover:shadow-2xl"
+                                    >
+                                        <div className="flex items-center gap-4 mb-3">
+                                            <span className="text-4xl">🔑</span>
+                                            <h3 className="text-xl font-black text-white uppercase">Key Word</h3>
+                                        </div>
+                                        <p className="text-sm text-white/80">C1 Part 4 · Key word transformations, exactly as in the exam, built from your words. Uses the current list filters.</p>
+                                    </button>
+
                                     {/* 🆕 V17.02: My Sentence */}
                                     <button
                                         onClick={() => {
@@ -11858,6 +11894,19 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     )}
 
                     {/* 🆕 V11.31: TRANSLATION EXERCISE MODAL */}
+                    {keyWordPool && (
+                        <div className="fixed inset-0 bg-black/95 z-[100] flex items-start sm:items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
+                            <div className="w-full my-2 sm:my-8">
+                                <KeyWord
+                                    words={keyWordPool}
+                                    aiAsk={aiAsk}
+                                    onRecord={recordKeyWord}
+                                    onClose={() => { setKeyWordPool(null); setShowExercisesModal(true); }}
+                                    onEdit={w => { setEditingWord(w); setOriginalEditData({ ...w }); setShowAddModal(true); }}
+                                />
+                            </div>
+                        </div>
+                    )}
                     {showMySentence && mySentenceWords.length > 0 && (
                         <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-start sm:items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto`}>
                             <div className="w-full my-2 sm:my-8">
