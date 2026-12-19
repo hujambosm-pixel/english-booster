@@ -128,6 +128,23 @@ export function applyEvidence(w, kind, success, now = Date.now(), weight = 1) {
     return out;
 }
 
+/**
+ * V17.03: what a result really changed, in words: "🧠 production memory 4 → 9 days · next review Sun 22".
+ * before = the word before the result; patch = applyEvidence's output.
+ */
+export function memoryChange(before, kind, patch, now = Date.now()) {
+    const ev = EVIDENCE[kind];
+    if (!ev || !patch) return '';
+    const t = ev.track;
+    const b = Number(before && before[`${t}_stability`]) || 0;
+    const a = Number(patch[`${t}_stability`] ?? b) || 0;
+    const days = n => n < 1 ? 'not started' : `${Math.round(n)} day${Math.round(n) === 1 ? '' : 's'}`;
+    const due = patch[`${t}_due`];
+    const when = due ? new Date(due).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric' }) : '';
+    const name = t === 'prod' ? 'using it' : 'recognising it';
+    return `🧠 ${name}: ${b ? days(b) : 'new'} → ${days(a)}${when ? ` · next review ${when}` : ''}`;
+}
+
 /** Is a track due (or overdue)? */
 export function isDue(w, track, now = Date.now()) {
     const d = w[`${track}_due`];

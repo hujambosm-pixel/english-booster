@@ -22,6 +22,8 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
     const [listening, setListening] = useState(false);
     const [results, setResults] = useState([]);
     const [finished, setFinished] = useState(false);
+    const [memoryNote, setMemoryNote] = useState(''); // V17.03: memory change of an "I don't know it"
+    const [wrongChange, setWrongChange] = useState('');
     const recRef = useRef(null);
     const qTokenRef = useRef(0);
     const inputRef = useRef(null);
@@ -89,7 +91,8 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
         await showHint();
         // counts as a failed production now; the sentence they write afterwards is practice only
         const res = { verdict: 'unknown', note: "You didn't know it yet — now write a sentence of your own with it.", recorded: true };
-        await onRecord(w, { success: false, weight: 1 }, { verdict: 'unknown', good: false, note: res.note });
+        const change = await onRecord(w, { success: false, weight: 1 }, { verdict: 'unknown', good: false, note: res.note });
+        setMemoryNote(change || '');
         setResults(prev => [...prev, { id: w.id, vocabulary: w.vocabulary, verdict: 'unknown' }]);
         setTimeout(() => inputRef.current && inputRef.current.focus(), 50);
     }
@@ -106,17 +109,17 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
         try {
             const j = cleanJudgement(w, await aiAsk(judgeSentencePrompt(w, question, text)));
             if (!j) throw new Error('bad judgement');
-            let recorded = false;
+            let recorded = false, change = dontKnow ? memoryNote : '';
             if (!dontKnow) {
                 // a wrong first attempt is only recorded once the retry is used up or refused
                 if (j.verdict !== 'wrong' || attempt > 1) {
                     const ev = evidenceFor({ verdict: j.verdict, hintUsed: !!hint, attempt, dontKnow });
-                    await onRecord(w, ev, { verdict: j.verdict, good: ev.success, note: j.note });
+                    change = await onRecord(w, ev, { verdict: j.verdict, good: ev.success, note: j.note });
                     recorded = true;
                     setResults(prev => [...prev, { id: w.id, vocabulary: w.vocabulary, verdict: j.verdict }]);
                 }
             }
-            setResult({ ...j, recorded });
+            setResult({ ...j, recorded, change: change || '' });
         } catch (e) {
             console.warn('[My Sentence] judge failed', e);
             setWarn('The AI could not check your answer. Try again in a moment.');
@@ -130,12 +133,13 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
     }
     async function acceptWrong() {
         // they don't want a second go: record the failed attempt now
-        await onRecord(w, { success: false, weight: 1 }, { verdict: 'wrong', good: false, note: result.note });
+        const change = await onRecord(w, { success: false, weight: 1 }, { verdict: 'wrong', good: false, note: result.note });
         setResults(prev => [...prev, { id: w.id, vocabulary: w.vocabulary, verdict: 'wrong' }]);
+        if (change) { setWrongChange(change); setResult(r => ({ ...r, recorded: true, change })); return; }
         next();
     }
     function next() {
-        setAnswer(''); setHint(null); setAttempt(1); setDontKnow(false); setResult(null); setWarn('');
+        setAnswer(''); setHint(null); setAttempt(1); setDontKnow(false); setResult(null); setWarn(''); setMemoryNote(''); setWrongChange('');
         if (idx + 1 < words.length) setIdx(idx + 1);
         else if (inSession) onClose();
         else setFinished(true);
@@ -234,6 +238,7 @@ export default function MySentence({ words, aiAsk, aboutMe, inSession, onRecord,
                     <div className={`p-4 rounded-2xl border ${VERDICT[result.verdict].cls}`}>
                         <div className="font-black">{VERDICT[result.verdict].icon} {VERDICT[result.verdict].label}{dontKnow ? ' · practice only' : ''}</div>
                         {result.note && <div className="text-sm mt-1">{result.note}</div>}
+                        {result.change && <div className="text-xs font-bold text-teal-200 mt-2">{result.change}{dontKnow ? ' (from "I don\'t know it")' : ''}</div>}
                     </div>
                     <div className="p-4 rounded-2xl bg-slate-800/70 border border-white/10 text-sm space-y-2">
                         <div className="text-slate-300">✍️ <span className="italic">“{answer.trim()}”</span></div>

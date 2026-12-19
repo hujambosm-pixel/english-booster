@@ -3,7 +3,7 @@ import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V
 import MySentence from './MySentence.jsx' // 🆕 V17.02
 import { lookupMeanings, enrichWord, pickSensePrompt, verifyStoredWord, measuredFrequency, FAMILIES as WORD_FAMILIES } from './wordData.js' // 🆕 V16.7
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
-import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE, buildDailyPlan, dueForecast, localDay } from './memory.js' // 🆕 V16.0
+import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE, buildDailyPlan, dueForecast, localDay, memoryChange } from './memory.js' // 🆕 V16.0
 import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty, findUnderstandingPairs, buildUnderstoodPrompt, verifyUnderstood, highlightSegments, genuineUsages, attachContext, isAskingAbout } from './vocabEvaluation.js' // 🆕 V15.05
 
         const FAMILIES = ["Noun", "Adjective", "Adverb", "Verb", "Phrasal Verb", "Preposition", "Idiom", "Chunk"];
@@ -594,7 +594,10 @@ ALTER TABLE vocabulary_v4
                         u.results = u.results.filter(r => r.id !== word.id).concat([{ id: word.id, vocabulary: word.vocabulary, verdict: info.verdict, good: info.good, note: info.note || '' }]);
                     } catch (e) { console.warn('[My Sentence] undo copy failed', e); }
                 }
-                await recordEvidence(word, 'produce', ev.success, null, ev.weight);
+                const res = await recordEvidence(word, 'produce', ev.success, null, ev.weight);
+                const change = res && res._change || '';
+                if (todayRunRef.current && sessionUndoRef.current) sessionUndoRef.current.results = sessionUndoRef.current.results.map(r => r.id === word.id ? { ...r, change } : r);
+                return change;
             }
             async function loadMySentence() {
                 try {
@@ -2261,7 +2264,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                     setWords(prev => prev.map(w => w.id === word.id ? { ...w, ...patch } : w));
                     markPracticeDay(); // 🆕 V16.2
                     queueVerify([{ ...current, ...patch }]); // 🆕 V16.7: check its data in the background
-                    return patch;
+                    return { ...patch, _change: memoryChange(current, kind, patch) }; // 🆕 V17.03
                 } catch (e) {
                     console.warn('[Memory] evidence not saved', e);
                     return null;
@@ -5872,17 +5875,43 @@ Return ONLY the JSON object.`;
 
             const getFormattedDate = () => new Date().toISOString().split('T')[0];
 
+            // 🆕 V17.03: Supabase returns at most 1,000 rows per request — read every page, then check the total
+            async function fetchAllWords() {
+                const { count, error: cErr } = await supabase.from('vocabulary_v4').select('id', { count: 'exact', head: true }).is('deleted_at', null);
+                if (cErr) throw cErr;
+                const all = [];
+                for (let from = 0; ; from += 1000) {
+                    const { data, error } = await supabase.from('vocabulary_v4').select('*').is('deleted_at', null).order('id', { ascending: true }).range(from, from + 999);
+                    if (error) throw error;
+                    all.push(...(data || []));
+                    if (!data || data.length < 1000) break;
+                }
+                if (count != null && all.length !== count) throw new Error(`only ${all.length} of ${count} words were read — try again`);
+                return all;
+            }
+            async function exportJsonBackup() {
+                try {
+                    const data = await fetchAllWords();
+                    const link = document.createElement("a");
+                    link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+                    link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
+                    alert(`✅ Backup saved: ${data.length.toLocaleString()} words (all of them).`);
+                } catch (e) { alert('❌ Backup failed: ' + (e.message || e)); }
+            }
+
             const exportCSV = async () => {
-                // 🆕 V11.2: Export only non-deleted items
-                const { data } = await supabase.from('vocabulary_v4').select('*').is('deleted_at', null).order('created_at', { ascending: false });
+                // 🆕 V11.2: Export only non-deleted items · 🆕 V17.03: every row, not just the first 1,000
+                let data;
+                try { data = await fetchAllWords(); } catch (e) { alert('❌ Export failed: ' + (e.message || e)); return; }
                 if (!data || data.length === 0) return;
                 const headers = Object.keys(data[0]);
-                const rows = data.map(w => headers.map(h => `"${(w[h] || '').toString().replace(/"/g, '""')}"`).join(";"));
+                const rows = data.map(w => headers.map(h => `"${(w[h] ?? '').toString().replace(/"/g, '""')}"`).join(";")); // ?? keeps 0 values
                 const csvContent = "\ufeff" + [headers.join(";"), ...rows].join("\n");
                 const link = document.createElement("a");
                 link.href = URL.createObjectURL(new Blob([csvContent], { type: 'text/csv;charset=utf-8;' }));
                 link.download = `Booster_Export_${getFormattedDate()}.csv`;
                 link.click();
+                alert(`✅ Exported ${data.length.toLocaleString()} words (all of them).`);
             };
 
             const handleImport = async (e) => {
@@ -7835,7 +7864,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.02</span>
+                                        English Booster <span className="version-text">v17.03</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -8570,12 +8599,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     </div>
 
                                     <div className="grid grid-cols-2 gap-4">
-                                        <button onClick={async () => {
-                                            const {data} = await supabase.from('vocabulary_v4').select('*').is('deleted_at', null);
-                                            const link = document.createElement("a");
-                                            link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
-                                            link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
-                                        }} data-tip="SAFE BACKUP: Reliable JSON format with all database metadata." className="tooltip bg-emerald-600/20 text-emerald-400 border border-emerald-500/30 py-4 rounded-2xl font-black uppercase text-[10px] tracking-widest">JSON Backup</button>
+                                        <button onClick={exportJsonBackup} data-tip="SAFE BACKUP: Reliable JSON format with all database metadata." className="tooltip bg-emerald-600/20 text-emerald-400 border border-emerald-500/30 py-4 rounded-2xl font-black uppercase text-[10px] tracking-widest">JSON Backup</button>
                                         
                                         <button onClick={exportCSV} data-tip="EXCEL EDIT: Best for reading/editing. Remember to save as CSV." className="tooltip bg-blue-600/20 text-blue-400 border border-blue-500/30 py-4 rounded-2xl font-black uppercase text-[10px] tracking-widest">Excel Export</button>
                                         
@@ -13153,7 +13177,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                                 {changeable && (
                                                                     <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
                                                                         <span className="text-slate-500">{r.current || 'New'} →</span>
-                                                                        {memoryState === 'ready' ? <span className="font-black text-white">{r.proposed || '—'} {r.evidence ? `· ${EVIDENCE[r.evidence.kind].label}${r.evidence.success ? '' : ' (failed)'}` : ''}</span> : <select
+                                                                        {memoryState === 'ready' ? <span className="font-black text-white">{r.proposed || '—'} {r.evidence ? `· ${EVIDENCE[r.evidence.kind].label}${r.evidence.success ? '' : ' (failed)'}` : ''}
+                                                                            {r.evidence && r.word && <span className="block font-bold text-teal-200 mt-0.5">{memoryChange(r.word, r.evidence.kind, applyEvidence(r.word, r.evidence.kind, r.evidence.success))}</span>}</span> : <select
                                                                             value={r.proposed || ''}
                                                                             disabled={liveEval.saving || liveEval.saved !== undefined}
                                                                             onChange={e => {
@@ -13561,7 +13586,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         <div key={r.id} className={`flex items-center gap-2 px-3 py-2 text-sm ${undone ? 'opacity-40 line-through' : ''}`}>
                                                             <span>{r.good ? '✅' : r.verdict === 'unknown' ? '❓' : '❌'}</span>
                                                             <span className="font-bold text-white">{r.vocabulary}</span>
-                                                            <span className="text-xs text-slate-300 flex-1 truncate" title={r.note}>{r.note}</span>
+                                                            <span className="text-xs text-slate-300 flex-1 min-w-0" title={r.note}><span className="block truncate">{r.note}</span>{r.change && <span className="block text-teal-200 truncate">{r.change}</span>}</span>
                                                             {!undone && <button onClick={() => undoSessionResult(r.id)} title="Undo this result: the word goes back to how it was before this step" className="text-xs font-bold text-slate-300 hover:text-white whitespace-nowrap">↩ Undo</button>}
                                                         </div>
                                                     );
