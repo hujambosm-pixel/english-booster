@@ -21,7 +21,7 @@ export default function MistakesView({ supabase, state, onPractise, contextReady
         setRows(data || []); setLoading(false);
     }
     async function dismiss(r) {
-        if (!confirm(`Remove "${r.pattern}"? (use it when it isn't really a mistake)`)) return;
+        if (!confirm(`Delete "${r.pattern}" from My mistakes?`)) return;
         await supabase.from('mistakes').update({ deleted_at: new Date().toISOString() }).eq('id', r.id);
         setRows(prev => prev.filter(x => x.id !== r.id));
     }
@@ -68,7 +68,7 @@ export default function MistakesView({ supabase, state, onPractise, contextReady
                                 <div className="text-white"><span>{r.kind === 'natural' ? '💡' : '❌'}</span> <b>{r.pattern}</b>{r.mastered_at && <span className="ml-2 text-xs font-black px-2 py-0.5 rounded-full bg-green-600/30 text-green-200">✅ mastered</span>}{r.count > 1 && <span className="ml-2 text-xs font-black px-2 py-0.5 rounded-full bg-orange-600/30 text-orange-200">×{r.count}</span>}</div>
                                 <div className="text-xs mt-0.5"><span className="line-through text-red-300/80">{r.wrong}</span> → <span className="text-green-300 font-bold">{r.correct}</span> <span className="text-slate-400">· {r.category}</span></div>
                             </button>
-                            <button onClick={() => dismiss(r)} title="Not a mistake — remove it" className="text-sm opacity-60 hover:opacity-100">✖</button>
+                            <button onClick={() => dismiss(r)} title="Delete this mistake" className="text-sm opacity-60 hover:opacity-100">🗑</button>
                         </div>
                         {open === r.id && (
                             <div className="mt-2 p-3 rounded-xl bg-slate-900/70 space-y-1 text-xs text-slate-300">

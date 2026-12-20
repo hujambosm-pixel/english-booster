@@ -1,6 +1,6 @@
 // 🆕 V17.08: 🩹 Fix it — practise the saved mistakes until they are mastered (spaced review)
 import React, { useState, useEffect, useRef } from 'react';
-import { fixFormat, newTaskPrompt, judgeFixPrompt, mistakeAfterResult, dueQuery, MASTERED_DAYS, EXERCISE_LABEL } from './mistakes.js';
+import { fixFormat, gapTaskPrompt, cleanGap, fixSnippet, quickFixCheck, judgeFixPrompt, mistakeAfterResult, dueQuery, MASTERED_DAYS, EXERCISE_LABEL } from './mistakes.js';
 import { tone, confetti } from './fx.js';
 
 const SESSION = 8;
@@ -18,6 +18,11 @@ export default function FixIt({ supabase, aiAsk, inSession, onClose, limit = SES
     const [extra, setExtra] = useState(false);     // practising beyond what's due
     const [idx, setIdx] = useState(0);
     const [task, setTask] = useState('');
+    const [gap, setGap] = useState(null);          // 🆕 V17.19: { before, after, base, answers }
+    const [snip, setSnip] = useState({ pre: '', text: '', post: '' });
+    const [retype, setRetype] = useState('');      // after a miss: type the correct form once
+    const [retypeOk, setRetypeOk] = useState(true);
+    const [mode, setMode] = useState('own');
     const [loadingTask, setLoadingTask] = useState(false);
     const [answer, setAnswer] = useState('');
     const [checking, setChecking] = useState(false);
@@ -42,25 +47,37 @@ export default function FixIt({ supabase, aiAsk, inSession, onClose, limit = SES
         setRows(data || []); setIdx(0); setLoadId(n => n + 1);
     }
     const cur = rows && rows[idx];
-    const format = formatsRef.current[idx] || 'own';
+    const format = mode;
+    const focus = () => setTimeout(() => inputRef.current && inputRef.current.focus(), 60);
 
     useEffect(() => {
         if (!cur) return;
-        setAnswer(format === 'own' ? cur.sentence : ''); setResult(null); setErr('');
-        if (format === 'new') {
-            setLoadingTask(true); setTask('');
-            aiAsk(newTaskPrompt(cur)).then(r => setTask(String((r && r.task) || '').trim() || 'Write two sentences about your week.'))
-                .catch(() => setTask('Write two sentences about your week.')).finally(() => setLoadingTask(false));
-        } else setTask(cur.sentence);
-        setTimeout(() => inputRef.current && inputRef.current.focus(), 60);
+        setResult(null); setErr(''); setRetype(''); setRetypeOk(true); setGap(null);
+        const startOwn = () => {
+            const sn = fixSnippet(cur.sentence, cur.wrong);
+            setMode('own'); setSnip(sn); setAnswer(sn.text); setTask(cur.sentence); focus();
+        };
+        if ((formatsRef.current[idx] || 'own') === 'gap') {
+            setMode('gap'); setLoadingTask(true); setAnswer(''); setTask('');
+            aiAsk(gapTaskPrompt(cur)).then(r => {
+                const g = cleanGap(r);
+                if (g) { setGap(g); setTask(`${g.before} ___ ${g.after}${g.base ? ` (${g.base})` : ''}`); focus(); }
+                else if (cur.sentence) startOwn(); else setErr('The AI could not prepare a gap. Skip it or try later.');
+            }).catch(() => { if (cur.sentence) startOwn(); else setErr('The AI could not prepare a gap. Skip it or try later.'); })
+              .finally(() => setLoadingTask(false));
+        } else startOwn();
     }, [idx, loadId]);
+    // the whole sentence the learner ends up with (snippet edits are put back in place)
+    const fullAnswer = () => format === 'own' ? [snip.pre, answer.trim(), snip.post].filter(Boolean).join(' ') : answer.trim();
 
     async function check() {
         if (!cur || checking || !answer.trim()) return;
-        if (format === 'own' && answer.trim() === String(cur.sentence).trim()) { setErr('You haven\'t changed anything yet — find the mistake and fix it.'); return; }
+        if (format === 'own' && answer.trim() === String(snip.text).trim()) { setErr('You haven\'t changed anything yet — find the mistake and fix it.'); return; }
         setChecking(true); setErr('');
         try {
-            const r = await aiAsk(judgeFixPrompt(cur, format, task, answer.trim()));
+            // 🆕 V17.19: code first (instant); the AI only when the answer is different from the expected fix
+            let r = quickFixCheck(cur, format, answer, gap) ? { verdict: 'correct', note: '', other: '' } : null;
+            if (!r) r = await aiAsk(judgeFixPrompt(cur, format, task, fullAnswer()));
             const verdict = ['correct', 'partial', 'wrong', 'not_used'].includes(r && r.verdict) ? r.verdict : null;
             if (!verdict) throw new Error('no verdict');
             let patch = null;
@@ -70,7 +87,8 @@ export default function FixIt({ supabase, aiAsk, inSession, onClose, limit = SES
                 setRows(prev => prev.map((x, i) => i === idx ? { ...x, ...patch } : x));
                 setResults(prev => [...prev, { id: cur.id, pattern: cur.pattern, verdict, mastered: !!patch.mastered_at }]);
             }
-            setResult({ verdict, note: String(r.note || ''), model: String(r.model || ''), other: String(r.other || ''), patch });
+            setResult({ verdict, note: String(r.note || ''), other: String(r.other || ''), patch, said: answer.trim() });
+            if (verdict === 'wrong' || verdict === 'partial') { setRetypeOk(false); setRetype(''); setTimeout(() => { const el = document.getElementById('fix-retype'); if (el) el.focus(); }, 80); }
             const kind = verdict === 'correct' ? 'good' : verdict === 'partial' ? 'half' : verdict === 'wrong' ? 'bad' : '';
             if (kind) { setFx(kind); tone(kind); setTimeout(() => setFx(''), 900); }
             if (patch && patch.mastered_at) confetti(60); else if (verdict === 'correct') confetti(25);
@@ -133,52 +151,84 @@ export default function FixIt({ supabase, aiAsk, inSession, onClose, limit = SES
             <div className="rounded-3xl p-5 sm:p-7 mb-4 bg-gradient-to-br from-orange-700 to-rose-700 shadow-2xl fx-anim"
                 style={fx === 'bad' ? { animation: 'fxShake .5s' } : fx === 'good' ? { animation: 'fxGlow .8s' } : undefined}>
                 <div className="text-xs font-black uppercase tracking-widest text-white/75">
-                    {cur.kind === 'natural' ? '💡 Make it sound natural' : '❌ Fix the mistake'} · {cur.category}{cur.count > 1 ? ` · made ${cur.count}×` : ''}
+                    {format === 'gap' ? '✕ Fill the gap' : cur.kind === 'natural' ? '💡 Make it sound natural' : '✕ Fix your sentence'} · {cur.category}{cur.count > 1 ? ` · made ${cur.count}×` : ''}
                 </div>
-                <div className="mt-3 text-lg text-white leading-snug">
-                    {format === 'own'
-                        ? <>{cur.context
-                                ? <div className="text-sm text-white/85 mb-2">From {EXERCISE_LABEL[cur.exercise] || cur.exercise}{cur.exercise === 'translation' ? ' of' : ':'} <i>«{cur.context}»</i></div>
-                                : <div className="text-xs text-white/60 mb-2">{EXERCISE_LABEL[cur.exercise] || ''} · original exercise not saved (only this point is checked)</div>}
-                            You wrote: <i>“{cur.sentence}”</i><div className="text-sm text-white/80 mt-2">Find the {cur.kind === 'natural' ? 'part that doesn\'t sound natural' : 'mistake'} and rewrite the sentence correctly.</div></>
-                        : loadingTask ? <span className="animate-pulse text-white/80">Preparing a new situation…</span>
-                            : <>💬 {task}<div className="text-sm text-white/80 mt-2">Answer in 1–2 sentences of your own.</div></>}
-                </div>
+                {format === 'gap' ? (
+                    loadingTask ? <div className="mt-3 animate-pulse text-white/80">Preparing a new sentence…</div> : gap && <>
+                        <div className="text-xs text-white/70 mt-2">Review · you once wrote “{cur.wrong}”{cur.exercise ? ` in ${EXERCISE_LABEL[cur.exercise] || cur.exercise}` : ''}</div>
+                        <div className="mt-2 text-lg sm:text-xl text-white leading-relaxed">
+                            {gap.before}{' '}
+                            {result
+                                ? <b className={result.verdict === 'correct' ? 'text-green-200' : 'text-red-200 line-through'}>{result.said}</b>
+                                : <input ref={inputRef} value={answer} onChange={e => setAnswer(e.target.value)} autoComplete="off" spellCheck={false}
+                                    onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); check(); } }}
+                                    style={{ width: `${Math.max(7, (answer.length || 0) + 2)}ch` }}
+                                    className="max-w-full inline-block bg-black/30 border-0 border-b-[3px] border-white rounded-t-md px-2 py-0.5 text-white font-black text-center outline-none focus:bg-black/50" />}
+                            {' '}{gap.after}
+                        </div>
+                        {gap.base && <div className="text-sm text-white/80 mt-2">({gap.base}) · use the word in brackets in the right form</div>}
+                    </>
+                ) : <>
+                    <div className="text-xs text-white/75 mt-2">
+                        {cur.context ? <>From {EXERCISE_LABEL[cur.exercise] || cur.exercise}{cur.exercise === 'translation' ? ' · ' : ' · '}<i>«{cur.context}»</i></> : <>From {EXERCISE_LABEL[cur.exercise] || cur.exercise}</>}
+                    </div>
+                    {(snip.pre || snip.post) && <div className="text-xs text-white/60 mt-1">Only the part with the mistake</div>}
+                    <div className="text-sm text-white/90 mt-3">There is <b>1 {cur.kind === 'natural' ? 'part that doesn\'t sound natural' : 'mistake'}</b>. Change only what is wrong:</div>
+                    {!result ? (
+                        <div className="mt-2 flex items-start gap-1 text-white">
+                            {snip.pre && <span className="pt-3 text-white/60">…</span>}
+                            <textarea ref={inputRef} value={answer} rows={1} spellCheck={false}
+                                onChange={e => { setAnswer(e.target.value); e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 'px'; }}
+                                onFocus={e => { e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 'px'; const n = e.target.value.length; e.target.setSelectionRange(n, n); }}
+                                onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); check(); } }}
+                                className="flex-1 w-full p-3 rounded-xl bg-black/30 border-2 border-white/35 focus:border-white text-white text-lg leading-snug outline-none resize-none overflow-hidden" />
+                            {snip.post && <span className="pt-3 text-white/60">…</span>}
+                        </div>
+                    ) : <div className="mt-2 text-lg text-white/90 italic">{snip.pre ? '… ' : ''}{result.said}{snip.post ? ' …' : ''}</div>}
+                </>}
             </div>
 
             {!result && (
                 <>
-                    <textarea ref={inputRef} value={answer} onChange={e => setAnswer(e.target.value)} rows={3}
-                        onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); check(); } }}
-                        className="w-full p-4 rounded-2xl bg-slate-900 border border-white/10 text-white text-base focus:border-teal-400 outline-none resize-none" />
-                    {err && <p className="text-sm text-orange-300 mt-2">{err}</p>}
-                    <div className="grid grid-cols-2 gap-2 mt-3">
-                        <button onClick={next} className="py-3 rounded-xl font-black text-sm bg-slate-700 hover:bg-slate-600 text-white">Skip</button>
-                        <button onClick={check} disabled={!answer.trim() || checking || loadingTask} className="py-3 rounded-xl font-black text-sm bg-teal-600 hover:bg-teal-500 text-white disabled:opacity-40">{checking ? 'Checking…' : 'Check ▶'}</button>
+                    {err && <p className="text-sm text-orange-300 mb-2">{err}</p>}
+                    <div className="grid grid-cols-3 gap-2">
+                        <button onClick={next} className="py-4 rounded-2xl font-black text-sm bg-slate-700 hover:bg-slate-600 text-white">Skip</button>
+                        <button onClick={check} disabled={!answer.trim() || checking || loadingTask} className="col-span-2 py-4 rounded-2xl font-black text-sm uppercase bg-teal-600 hover:bg-teal-500 text-white disabled:opacity-40">{checking ? 'Checking…' : 'Check ▶'}</button>
                     </div>
+                    <p className="text-[11px] text-slate-500 mt-2 text-center">Enter = Check</p>
                 </>
             )}
 
             {result && (
                 <div className="space-y-3">
                     <div className={`p-4 rounded-2xl border ${VERDICT[result.verdict].cls}`}>
-                        <div className="font-black text-lg">{VERDICT[result.verdict].icon} {VERDICT[result.verdict].label}</div>
-                        {result.note && <div className="text-sm mt-1">{result.note}</div>}
+                        <div className="font-black text-lg">{VERDICT[result.verdict].icon} {result.verdict === 'wrong' || result.verdict === 'partial' ? `${VERDICT[result.verdict].label} — here it is` : VERDICT[result.verdict].label}</div>
+                        {(result.verdict === 'wrong' || result.verdict === 'partial') && <div className="text-xs mt-1 opacity-80">You: <span className="text-red-200">{result.said}</span></div>}
+                        {result.verdict !== 'not_used' && <div className="text-base mt-2 leading-relaxed text-white">
+                            {format === 'gap'
+                                ? <>{gap.before} <span className="line-through text-red-300">{cur.wrong}</span> <b className="text-green-300">{result.verdict === 'correct' ? result.said : gap.answers[0]}</b> {gap.after}</>
+                                : <>{snip.pre ? '… ' : ''}{(() => { const s = String(snip.text || cur.sentence), k = s.toLowerCase().indexOf(String(cur.wrong).toLowerCase());
+                                    return k < 0 ? <><span className="line-through text-red-300">{cur.wrong}</span> → <b className="text-green-300">{cur.correct}</b></>
+                                        : <>{s.slice(0, k)}<span className="line-through text-red-300">{s.slice(k, k + cur.wrong.length)}</span> <b className="text-green-300">{cur.correct}</b>{s.slice(k + cur.wrong.length)}</>; })()}{snip.post ? ' …' : ''}</>}
+                        </div>}
+                        {result.note && <div className="text-sm mt-2 opacity-90">{result.note}</div>}
+                        {result.verdict !== 'not_used' && <div className="text-xs mt-2 text-slate-300">{cur.pattern}{result.patch && <> · <b className="text-teal-200">{result.patch.mastered_at ? '🏆 Mastered!' : `🔁 Comes back ${inDays(result.patch.due)}`}</b></>}</div>}
+                        {result.other && <div className="text-slate-400 text-xs mt-1">📝 Other notes (don't count): {result.other}</div>}
+                        {!retypeOk && <div className="mt-3">
+                            <div className="text-sm">Type the correct part once to fix it in your memory:</div>
+                            <input id="fix-retype" value={retype} autoComplete="off" spellCheck={false} placeholder={format === 'gap' ? gap.answers[0] : cur.correct}
+                                onChange={e => { setRetype(e.target.value); const want = String(format === 'gap' ? gap.answers[0] : cur.correct).toLowerCase().trim(); if (e.target.value.toLowerCase().trim() === want) { setRetypeOk(true); tone('tap'); } }}
+                                onKeyDown={e => { if (e.key === 'Enter' && retypeOk) next(); }}
+                                className="mt-2 w-full sm:w-auto min-w-[14rem] bg-black/30 border-0 border-b-[3px] border-white/70 rounded-t-md px-2 py-1 text-white font-bold outline-none" />
+                        </div>}
                     </div>
-                    {result.verdict !== 'not_used' && <div className="p-4 rounded-2xl bg-slate-800/70 border border-white/10 text-sm space-y-1.5">
-                        <div className="text-white"><b>{cur.pattern}</b>: <span className="line-through text-red-300/80">{cur.wrong}</span> → <b className="text-green-300">{cur.correct}</b></div>
-                        {cur.explanation && <div className="text-slate-300">💡 {cur.explanation}</div>}
-                        {result.model && <div className="text-teal-200">✨ {result.model}</div>}
-                        {result.other && <div className="text-slate-400 text-xs">📝 Other notes (don't count): {result.other}</div>}
-                        {result.patch && <div className="text-xs font-bold text-teal-200">{result.patch.mastered_at ? `🏆 Mastered! It won't come back unless you make it again.` : `🔁 Comes back ${inDays(result.patch.due)}`}</div>}
-                    </div>}
                     {result.verdict === 'not_used' ? (
                         <div className="grid grid-cols-2 gap-2">
                             <button onClick={next} className="py-4 rounded-2xl bg-slate-700 hover:bg-slate-600 text-white font-black">Skip</button>
-                            <button autoFocus onClick={() => { setResult(null); setTimeout(() => inputRef.current && inputRef.current.focus(), 50); }} className="py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black">↻ Try again</button>
+                            <button autoFocus onClick={() => { setResult(null); focus(); }} className="py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black">↻ Try again</button>
                         </div>
                     ) : (
-                        <button autoFocus onClick={next} className="w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-lg">{idx + 1 < rows.length ? 'Next ▶' : 'Finish ▶'}</button>
+                        <button autoFocus disabled={!retypeOk} onClick={next} className="disabled:opacity-40 w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-lg">{idx + 1 < rows.length ? 'Next ▶' : 'Finish ▶'}</button>
                     )}
                 </div>
             )}

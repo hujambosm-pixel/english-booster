@@ -162,14 +162,55 @@ export const MASTERED_DAYS = 15; // three right answers in a row on different da
 
 /** Which format for this item: 'own' (fix the sentence you wrote) or 'new' (use the pattern in a new answer). */
 export function fixFormat(row) {
-    if (!row.sentence || row.sentence.length > 300) return 'new';
-    return (row.attempts || 0) % 2 === 0 ? 'own' : 'new';
+    // 🆕 V17.19: first time (and every other review) fix your own sentence; in between, fill a gap in a new sentence
+    if (!row.sentence) return 'gap';
+    return (row.attempts || 0) % 2 === 0 ? 'own' : 'gap';
 }
 
-export function newTaskPrompt(row) {
-    return `Write ONE short everyday question (max 25 words) for a Spanish-speaking C1 learner of English. The most natural answer to it should need this structure: "${row.pattern}" (correct form: "${row.correct}"; the learner once wrote "${row.wrong}").
-Do NOT mention the structure, the words "${row.correct}" or any grammar term, and don't give an example. Ask about their real life.
-Reply ONLY with JSON: {"task": "..."}`;
+const normFix = s => String(s || '').toLowerCase().replace(/[’']/g, "'").replace(/[^a-z0-9' -]+/g, ' ').replace(/\s+/g, ' ').trim();
+const hasPhrase = (text, phrase) => { const p = normFix(phrase); return !!p && (' ' + normFix(text) + ' ').includes(' ' + p + ' '); };
+
+/** Long sentences (Talk, Writing): only the part around the mistake is edited. */
+export function fixSnippet(sentence, wrong, maxWords = 9) {
+    const s = String(sentence || '');
+    if (s.length <= 140 || !wrong) return { pre: '', text: s, post: '' };
+    const i = s.toLowerCase().indexOf(String(wrong).toLowerCase());
+    if (i < 0) return { pre: '', text: s, post: '' };
+    const before = s.slice(0, i).split(' '), after = s.slice(i + wrong.length).split(' ');
+    const keepB = before.slice(-maxWords), keepA = after.slice(0, maxWords + 1);
+    const pre = before.slice(0, before.length - keepB.length).join(' '), post = after.slice(keepA.length).join(' ');
+    return { pre, text: keepB.join(' ') + s.slice(i, i + wrong.length) + keepA.join(' '), post };
+}
+
+/** Code check before asking the AI: true = fixed, null = can't tell. */
+export function quickFixCheck(row, format, answer, gap) {
+    if (format === 'gap') {
+        const a = normFix(answer);
+        return gap && (gap.answers || []).some(x => normFix(x) === a) ? true : null;
+    }
+    const wrongInsideCorrect = normFix(row.correct).includes(normFix(row.wrong));
+    if (hasPhrase(answer, row.correct) && (wrongInsideCorrect || !hasPhrase(answer, row.wrong))) return true;
+    return null;
+}
+
+export function gapTaskPrompt(row) {
+    return `Create ONE gap-fill sentence for a Spanish-speaking C1 learner of English, in the style of Cambridge exams.
+The gap must test exactly this point: "${row.pattern}" (correct form: "${row.correct}"; the learner once wrote "${row.wrong}"${row.sentence ? ` in: "${row.sentence}"` : ''}).
+Rules:
+- A NEW everyday sentence (max 22 words), not the learner's sentence.
+- The gap is 1–4 words: the answer is the correct form of the point (like "${row.correct}").
+- "base" is the clue in brackets: the base word(s) the learner must change or complete (e.g. "decide" for "decision", "he" for "himself", "be" for "were"). If no clue makes sense, give a short hint (max 4 words) in Spanish.
+- "answers": every correct answer for the gap (first = most natural).
+- "before"/"after": the sentence text before and after the gap. The answer must not appear in them.
+Reply ONLY with JSON: {"before":"...","after":"...","base":"...","answers":["..."]}`;
+}
+export function cleanGap(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const answers = (Array.isArray(raw.answers) ? raw.answers : [raw.answers]).map(x => String(x || '').trim()).filter(Boolean);
+    const before = String(raw.before || '').trim(), after = String(raw.after || '').trim();
+    if (!answers.length || (!before && !after) || answers[0].split(/\s+/).length > 4) return null;
+    if (answers.some(a => hasPhrase(before + ' ' + after, a))) return null;
+    return { before, after, base: String(raw.base || '').trim(), answers };
 }
 
 export function judgeFixPrompt(row, format, prompt, answer) {
@@ -178,15 +219,15 @@ export function judgeFixPrompt(row, format, prompt, answer) {
         : '';
     return `You are a C1 English teacher checking ONE specific point.
 THE POINT: "${row.pattern}" — the learner used to write "${row.wrong}" instead of "${row.correct}".${row.kind === 'natural' ? ' (This is about sounding natural, not about being wrong.)' : ''}
-${format === 'own' ? `TASK: find and fix the mistake in their old sentence: "${prompt}"` : `TASK: answer this question: "${prompt}"`}
+${format === 'own' ? `TASK: find and fix the mistake in their old sentence: "${prompt}"` : `TASK: fill the gap in this sentence (clue in brackets): "${prompt}"`}
 ${origin}
 LEARNER'S ANSWER: "${answer}"
 
 Judge ONLY that point:
-- "correct": the point is now handled right${format === 'new' ? ' (they used the structure correctly)' : ''}.
+- "correct": the point is now handled right${format === 'gap' ? ' (any correct, natural answer for the gap counts)' : ''}.
 - "partial": ${row.kind === 'natural' ? 'correct but still not the natural choice' : 'nearly right (e.g. right idea, small slip in the form)'}.
 - "wrong": the same mistake again, or another wrong form of it.
-- "not_used": ${format === 'own' ? 'they left that part unchanged and did not fix it' : 'they did not use the structure at all, so it cannot be judged'}.
+- "not_used": ${format === 'own' ? 'they left that part unchanged and did not fix it' : 'the answer is empty or unrelated, so it cannot be judged'}.
 Other mistakes do NOT count, but mention them briefly.
 
 Reply ONLY with JSON: {"verdict": "correct|partial|wrong|not_used", "note": "max 25 words, to the learner", "model": "a correct, natural version of their answer", "other": "other mistakes, very short, or empty"}`;
