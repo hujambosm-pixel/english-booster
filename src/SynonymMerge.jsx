@@ -17,8 +17,9 @@ const low = s => String(s || '').toLowerCase().trim();
  *  dict: Set(lowercase terms)   listed in the dictionary
  *  final: string[]; onChange(final)
  */
-export default function SynonymMerge({ current, suggestions = [], removals = [], verdicts = new Map(), by = '', source = 'Proposal', term = '', meaning = '', context = '', dict = new Set(), final, onChange }) {
+export default function SynonymMerge({ current, suggestions = [], removals = [], verdicts = new Map(), by = '', source = 'Proposal', term = '', meaning = '', context = '', dict = new Set(), inVocab = null, onAddWord = null, final, onChange }) {
     const [drag, setDrag] = useState(null);
+    const [adding, setAdding] = useState(null);
     const [open, setOpen] = useState(null); // chip whose notes are open (touch screens)
     const inFinal = t => final.some(f => low(f) === low(t));
     const removalOf = t => removals.find(r => low(r.term) === low(t));
@@ -60,20 +61,29 @@ export default function SynonymMerge({ current, suggestions = [], removals = [],
         const q = `Is "${t}" an exact synonym of "${term}"${meaning ? ` (${meaning})` : context ? ` in "${context}"` : ''}?`;
         return 'https://www.google.com/search?q=' + encodeURIComponent(q);
     };
+    // remember which words were missing when first checked, so a fresh add shows 📚✓
+    const [missing] = useState(() => new Set());
+    if (inVocab) [...current, ...suggestions.map(x => x.term)].forEach(t => { if (inVocab(t) === false) missing.add(low(t)); });
+    const notInListAtStart = t => missing.has(low(t));
     const toneCls = { red: 'text-red-300', amber: 'text-amber-300', green: 'text-green-300' };
 
     const chip = (t, side) => {
-        const st = status(t), added = isNew(t), notes = notesOf(t);
+        const st = status(t), added = isNew(t), removing = !added && !!removalOf(t), notes = notesOf(t);
+        // 🆕 V17.18: + green = proposed addition · − red = proposed removal (struck only when left out)
+        const nameCls = added ? 'text-green-200' : removing ? `text-red-300 ${side === 'left' ? 'line-through decoration-red-400' : ''}` : side === 'left' ? 'text-slate-400 line-through decoration-slate-500' : 'text-white';
+        const known = inVocab ? inVocab(t) : undefined;
         const tip = [...notes, side === 'left' ? 'Click to add it to the final list' : 'Click to leave it out'].join('\n');
         return (
             <div key={side + t} draggable onDragStart={() => setDrag(t)}
                 className={`relative flex items-start gap-1 px-2 py-1.5 rounded-lg border text-xs transition-colors ${side === 'right' ? 'bg-teal-900/30 border-teal-500/40 hover:border-teal-300' : 'bg-slate-900/60 border-white/10 hover:border-white/30'}`}>
                 <button type="button" onClick={() => move(t)} title={tip} className="text-left">
-                    <span className={`font-bold ${side === 'left' && !added ? 'text-slate-400 line-through decoration-red-400/70' : added ? 'text-green-200' : 'text-white'}`}>{added ? '+ ' : ''}{t}</span>
+                    <span className={`font-bold ${nameCls}`}>{added ? '+ ' : removing ? '− ' : ''}{t}</span>
                     {dict.has(low(t)) && <span> 📖</span>}
                     {st && <span className={`block text-[10px] font-bold ${toneCls[st.tone]}`}>{st.text}</span>}
                 </button>
                 {notes.length > 0 && <button type="button" onClick={() => setOpen(open === t ? null : t)} title="Why?" className="text-slate-400 hover:text-white leading-none">ⓘ</button>}
+                {onAddWord && known === false && <button type="button" disabled={adding === t} onClick={async () => { setAdding(t); await onAddWord(t); setAdding(null); }} title={`"${t}" is not in your vocabulary — click to add it as a new word`} className="leading-none text-[11px] opacity-70 hover:opacity-100 disabled:opacity-30">📚+</button>}
+                {onAddWord && known === true && adding === null && notInListAtStart(t) && <span title="Added to your vocabulary" className="leading-none text-[11px]">📚✓</span>}
                 <a href={searchUrl(t)} target="_blank" rel="noopener noreferrer" title={`Search the web: is "${t}" an exact synonym of "${term}"?`} className="opacity-60 hover:opacity-100 leading-none">🔍</a>
                 {open === t && (
                     <div className="absolute z-20 left-0 top-full mt-1 w-64 p-2 rounded-lg bg-slate-950 border border-white/20 shadow-xl text-[11px] text-slate-200 space-y-1" onClick={() => setOpen(null)}>

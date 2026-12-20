@@ -448,10 +448,10 @@ ALTER TABLE vocabulary_v4
             }
 
             // ✨ guided panel
-            async function openVerifyPanel(term, existing) {
+            async function openVerifyPanel(term, existing, direct = false) {
                 const t = String(term || '').trim();
                 if (!t) { alert('Please enter a word first!'); return; }
-                setVerifyPanel({ term: t, existing, step: 'loading' });
+                setVerifyPanel({ term: t, existing, step: 'loading', direct });
                 const senses = await lookupMeanings(t);
                 if (senses.length > 1) {
                     // 🆕 V17.17: group near-identical meanings, hide grammatical/technical/rare ones,
@@ -459,7 +459,7 @@ ALTER TABLE vocabulary_v4
                     let g = null;
                     try { g = applySenseGroups(senses, await aiAsk(senseGroupPrompt(t, senses, existing), true)); } catch (e) { console.warn('[Improve] grouping failed', e); }
                     if (g) {
-                        const base = { term: t, existing, options: g.groups, hiddenOpts: g.hidden, showAll: false, choice: g.pick };
+                        const base = { term: t, existing, direct, options: g.groups, hiddenOpts: g.hidden, showAll: false, choice: g.pick };
                         if (g.groups.length === 1 || (g.clear && existing && existing.context)) {
                             setVerifyPanel(base);
                             runVerifyPanel(t, existing, g.groups[g.pick]);
@@ -470,7 +470,7 @@ ALTER TABLE vocabulary_v4
                         if (existing && existing.context) {
                             try { const pick = await aiAsk(pickSensePrompt(t, senses, existing), true); pre = Math.max(0, (Number(pick && pick.sense) || 1) - 1); } catch (e) {}
                         }
-                        setVerifyPanel({ term: t, existing, step: 'choose', options: senses, hiddenOpts: [], showAll: false, choice: Math.min(pre, senses.length - 1) });
+                        setVerifyPanel({ term: t, existing, direct, step: 'choose', options: senses, hiddenOpts: [], showAll: false, choice: Math.min(pre, senses.length - 1) });
                     }
                 } else {
                     runVerifyPanel(t, existing, senses.length ? 0 : null);
@@ -511,17 +511,25 @@ ALTER TABLE vocabulary_v4
             function acceptVerifyPanel() {
                 const ed = verifyPanel && verifyPanel.edit;
                 if (!ed) return;
-                const set = (name, v) => { const el = document.querySelector(`[name="${name}"]`); if (el) el.value = v || ''; };
+                const set = (name, v) => { const el = document.querySelector(`[name="${name}"]`); if (!el) return; if (el.tagName === 'SELECT') { const o = [...el.options].find(o => o.value.toLowerCase() === String(v || '').toLowerCase()); if (o) el.value = o.value; return; } el.value = v || ''; };
                 set('synonyms', ed.synonyms); set('context', ed.context); set('family', ed.family);
                 if (ed.usage_level) setModalUsageLevel(ed.usage_level);
                 verifyAcceptedRef.current = true;
+                const direct = verifyPanel.direct;
                 setVerifyPanel(null);
+                // 🆕 V17.18: opened from the list → Accept saves straight away (✅ verified by you)
+                if (direct) setTimeout(() => { set('usage_level', ed.usage_level); const f = document.getElementById('edit-word-form'); if (f) f.requestSubmit(); }, 80);
+            }
+            function closeVerifyPanel() {
+                const direct = verifyPanel && verifyPanel.direct;
+                setVerifyPanel(null);
+                if (direct) { verifyAcceptedRef.current = false; setEditingWord(null); setShowAddModal(false); setSpellCheckResult(null); }
             }
             function openWordWithVerify(w) {
                 setEditingWord(w); setOriginalEditData({ ...w }); setShowAddModal(true); setSpellCheckResult(null); setUsageInfo(null);
                 setMagicFillModel(null); setMagicFillSnapshot(null); setModalUsageLevel(normaliseUsageLevel(w.usage_level) || '');
                 verifyAcceptedRef.current = false;
-                openVerifyPanel(w.vocabulary, w);
+                openVerifyPanel(w.vocabulary, w, true);
             }
             // 🆕 V16.3: Today — guided daily session
             const [showToday, setShowToday] = useState(false);
@@ -6089,7 +6097,7 @@ Return ONLY the JSON object.`;
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
                     if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.17', tables };
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.18', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
@@ -6382,6 +6390,40 @@ Return ONLY the JSON object.`;
             const [showReviewImport, setShowReviewImport] = useState(false);
             const [reviewPaste, setReviewPaste] = useState('');
             const [reviewPreview, setReviewPreview] = useState(null);   // { changes, skipped }
+            // 🆕 V17.18: which synonyms are already words in the list (📚+ adds the missing ones)
+            const [vocabKnown, setVocabKnown] = useState(() => new Map());
+            const vocabKnownRef = useRef(new Map());
+            async function ensureVocabKnown(terms) {
+                const todo = [...new Set((terms || []).map(t => String(t || '').trim()).filter(Boolean))].filter(t => !vocabKnownRef.current.has(t.toLowerCase()));
+                if (!todo.length) return;
+                const found = new Set();
+                for (let i = 0; i < todo.length; i += 25) {
+                    const part = todo.slice(i, i + 25);
+                    const or = part.map(t => `vocabulary.ilike."${t.replace(/["\\]/g, '').replace(/[%_]/g, m => '\\' + m)}"`).join(',');
+                    const { data, error } = await supabase.from('vocabulary_v4').select('vocabulary').is('deleted_at', null).or(or);
+                    if (error) { console.warn('[Vocab check]', error.message); return; }
+                    (data || []).forEach(r => found.add(String(r.vocabulary).toLowerCase().trim()));
+                }
+                const m = new Map(vocabKnownRef.current);
+                todo.forEach(t => m.set(t.toLowerCase(), found.has(t.toLowerCase())));
+                vocabKnownRef.current = m; setVocabKnown(m);
+            }
+            async function addSynonymAsWord(term, baseWord, family) {
+                const vocabulary = normaliseVocabularyCase(String(term).trim());
+                const { error } = await supabase.from('vocabulary_v4').insert([{ vocabulary, family: family || null, synonyms: baseWord || null, favourite: 0, ai_source: 'manual' }]);
+                if (error) { alert('❌ Could not add "' + vocabulary + '": ' + error.message); return false; }
+                const m = new Map(vocabKnownRef.current); m.set(String(term).toLowerCase().trim(), true);
+                vocabKnownRef.current = m; setVocabKnown(m);
+                fetchWords(0, true);
+                return true;
+            }
+            useEffect(() => {
+                const mg = verifyPanel && verifyPanel.merge;
+                if (mg) ensureVocabKnown([...mg.current, ...mg.suggestions.map(x => x.term)]);
+            }, [verifyPanel && verifyPanel.merge]);
+            useEffect(() => {
+                if (reviewPreview && reviewPreview.items) ensureVocabKnown(reviewPreview.items.flatMap(it => [...(it.current || []), ...(it.suggestions || []).map(x => x.term)]));
+            }, [reviewPreview]);
             const [reviewChecked, setReviewChecked] = useState({});     // "id::field" -> bool
             const [reviewBusy, setReviewBusy] = useState(false);
             const [reviewResult, setReviewResult] = useState(null);
@@ -8109,7 +8151,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.17</span>
+                                        English Booster <span className="version-text">v17.18</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -9064,7 +9106,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         {editingWord && <SourceBadge record={editingWord} />}
                                     </div>
                                 </div>
-                                <form onSubmit={handleSave} className="grid grid-cols-1 sm:grid-cols-2 gap-5 overflow-y-auto custom-scroll px-8 py-6 flex-1">
+                                <form id="edit-word-form" onSubmit={handleSave} className="grid grid-cols-1 sm:grid-cols-2 gap-5 overflow-y-auto custom-scroll px-8 py-6 flex-1">
                                     {/* 🆕 V14.67: which model generated the fields below — pinned to the top of the form */}
                                     {magicFillModel && (
                                         <div className="sm:col-span-2 -mb-1 py-2 px-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
@@ -9420,7 +9462,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                             <div className="mt-1">
                                                                 <div className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">Synonyms</div>
                                                                 <SynonymMerge current={it.current} suggestions={it.suggestions} removals={it.removals} verdicts={it.verdicts} by={it.by} source="Proposal"
-                                                                    term={it.word} context={it.record.context} dict={it.dict || new Set()} final={st.final} onChange={f => setSt({ final: f })} />
+                                                                    term={it.word} context={it.record.context} dict={it.dict || new Set()}
+                                                                    inVocab={t => vocabKnown.get(String(t).toLowerCase().trim())} onAddWord={t => addSynonymAsWord(t, it.word, it.record.family)} final={st.final} onChange={f => setSt({ final: f })} />
                                                             </div>
                                                         )}
                                                         {it.ctxOp && choice('Example (context)', 'ctx', it.record.context, it.ctxOp.next, it.ctxOp.why, it.ctxOk, it.ctxOp.problem)}
@@ -13729,7 +13772,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="glass-card p-5 sm:p-7 rounded-3xl w-full max-w-xl overflow-y-auto custom-scroll space-y-4 text-sm" style={{maxHeight: '94dvh'}}>
                                 <div className="flex justify-between items-center">
                                     <h2 className="text-lg sm:text-xl font-black main-gradient uppercase italic">✨ {verifyPanel.term}</h2>
-                                    <button onClick={() => setVerifyPanel(null)} className="text-slate-400 hover:text-white text-3xl">&times;</button>
+                                    <button onClick={closeVerifyPanel} className="text-slate-400 hover:text-white text-3xl">&times;</button>
                                 </div>
                                 {verifyPanel.step === 'loading' && <div className="py-8 text-center text-slate-400 animate-pulse">📖 Looking it up in the dictionary…</div>}
                                 {verifyPanel.step === 'working' && <div className="py-8 text-center text-slate-400 animate-pulse">✍️ Writing and checking the card…</div>}
@@ -13787,6 +13830,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     <SynonymMerge current={verifyPanel.merge.current} suggestions={verifyPanel.merge.suggestions} removals={verifyPanel.merge.removals}
                                                         verdicts={verifyPanel.merge.verdicts} by={verifyPanel.merge.by} source="Proposal" dict={verifyPanel.merge.dict}
                                                         term={verifyPanel.term} meaning={r.sense && r.sense.definition}
+                                                        inVocab={t => vocabKnown.get(String(t).toLowerCase().trim())} onAddWord={t => addSynonymAsWord(t, verifyPanel.term, ed.family || (verifyPanel.existing && verifyPanel.existing.family))}
                                                         final={verifyPanel.merge.final}
                                                         onChange={f => setVerifyPanel(p => ({ ...p, merge: { ...p.merge, final: f }, edit: { ...p.edit, synonyms: f.join(', ') } }))} />
                                                 ) : <input value={ed.synonyms || ''} onChange={e => setEd('synonyms', e.target.value)} className="w-full mt-1 p-2 rounded-lg" />}
@@ -13816,7 +13860,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 <button onClick={() => (r.senses.length > 1 ? setVerifyPanel(p => (p.options ? { ...p, step: 'choose' } : { ...p, step: 'choose', options: r.senses, hiddenOpts: [], showAll: false, choice: Math.max(0, r.senses.indexOf(r.sense)) })) : runVerifyPanel(verifyPanel.term, ex, r.senses.length ? 0 : null))} className="py-3 rounded-2xl bg-slate-700 hover:bg-slate-600 text-white font-black uppercase text-xs">{r.senses.length > 1 ? '↩ Other meaning' : '↻ Try again'}</button>
                                                 <button onClick={acceptVerifyPanel} className="py-3 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-xs">✓ Accept</button>
                                             </div>
-                                            <p className="text-[10px] text-slate-500 text-center">Accept fills the form; press Commit changes to save it as ✅ verified by you.</p>
+                                            <p className="text-[10px] text-slate-500 text-center">{verifyPanel.direct ? 'Accept saves the word as ✅ verified by you.' : 'Accept fills the form; press Commit changes to save it as ✅ verified by you.'}</p>
                                         </>
                                     );
                                 })()}

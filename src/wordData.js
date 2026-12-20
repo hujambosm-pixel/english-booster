@@ -23,7 +23,7 @@ async function getJson(url) {
 }
 
 /** Meanings from Wiktionary (+ synonyms from Free Dictionary where available). */
-export async function lookupMeanings(term) {
+export async function lookupMeanings(term, depth = 0) {
     const key = String(term || '').trim().toLowerCase();
     if (!key) return [];
     if (cache.has(key)) return cache.get(key);
@@ -58,7 +58,19 @@ export async function lookupMeanings(term) {
             }
         }
     }
-    const out = senses.slice(0, 10);
+    // 🆕 V17.18: "Alternative form/spelling of X" → use X's meanings instead (one level only)
+    const ALT = /^(?:an?\s+)?(?:alternative|alternate|variant|less common|rare|dated|obsolete|archaic)?\s*(?:form|spelling)\s+of\s+["“]?([^"”.;(]+?)["”]?\s*\.?$/i;
+    let expanded = senses;
+    if (!depth) {
+        const targets = [...new Set(senses.map(s => (s.definition.match(ALT) || [])[1]).filter(Boolean).map(x => x.trim().toLowerCase()).filter(x => x && x !== key))];
+        if (targets.length) {
+            const extra = [];
+            for (const t of targets.slice(0, 2)) extra.push(...(await lookupMeanings(t, 1)).map(s => ({ ...s, synonyms: [...s.synonyms] })));
+            const own = senses.filter(s => !ALT.test(s.definition));
+            if (extra.length) expanded = [...own, ...extra];
+        }
+    }
+    const out = expanded.slice(0, 10);
     cache.set(key, out);
     return out;
 }
