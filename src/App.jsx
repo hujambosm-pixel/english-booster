@@ -9,8 +9,8 @@ import MistakesView from './MistakesView.jsx'
 import FixIt from './FixIt.jsx' // 🆕 V17.08
 import { patternKey, dueQuery } from './mistakes.js'
 import { reviewInstructions, parseProposals, applyOps, lastJsonArray, validId, termCheckPrompt, termVerdicts, initialFinal, splitSyn } from './externalReview.js' // 🆕 V17.13
-import SynonymMerge from './SynonymMerge.jsx' // 🆕 V17.16
-import { lookupMeanings, enrichWord, pickSensePrompt, verifyStoredWord, measuredFrequency, FAMILIES as WORD_FAMILIES } from './wordData.js' // 🆕 V16.7
+import SynonymMerge from './SynonymMerge.jsx' // 🆕 V17.17
+import { lookupMeanings, enrichWord, pickSensePrompt, senseGroupPrompt, applySenseGroups, verifyStoredWord, measuredFrequency, FAMILIES as WORD_FAMILIES } from './wordData.js' // 🆕 V16.7
 import { GIVE_UP_RE, MAX_HINTS, maskPattern, questionPrompt, hintPrompt, feedbackPrompt, judgePrompt, writingLevel, levelArrow } from './textTutor.js' // 🆕 V15.14
 import { applyEvidence, deriveLevel, isAutomatic, hasMemory, initFromLegacy, practicePriority, nextReviewInDays, MEMORY_SQL, EVIDENCE, buildDailyPlan, dueForecast, localDay, memoryChange } from './memory.js' // 🆕 V16.0
 import { buildMatcher, normaliseText, findUsages, buildJudgePrompt, verifyJudgements, proposeDifficulty, findUnderstandingPairs, buildUnderstoodPrompt, verifyUnderstood, highlightSegments, genuineUsages, attachContext, isAskingAbout } from './vocabEvaluation.js' // 🆕 V15.05
@@ -454,32 +454,44 @@ ALTER TABLE vocabulary_v4
                 setVerifyPanel({ term: t, existing, step: 'loading' });
                 const senses = await lookupMeanings(t);
                 if (senses.length > 1) {
-                    // preselect the meaning the current example uses (if any)
-                    let pre = 0;
-                    if (existing && existing.context) {
-                        try { const pick = await aiAsk(pickSensePrompt(t, senses, existing), true); pre = Math.max(0, (Number(pick && pick.sense) || 1) - 1); } catch (e) {}
+                    // 🆕 V17.17: group near-identical meanings, hide grammatical/technical/rare ones,
+                    // and skip the question when the example already settles it (or only one meaning is left)
+                    let g = null;
+                    try { g = applySenseGroups(senses, await aiAsk(senseGroupPrompt(t, senses, existing), true)); } catch (e) { console.warn('[Improve] grouping failed', e); }
+                    if (g) {
+                        const base = { term: t, existing, options: g.groups, hiddenOpts: g.hidden, showAll: false, choice: g.pick };
+                        if (g.groups.length === 1 || (g.clear && existing && existing.context)) {
+                            setVerifyPanel(base);
+                            runVerifyPanel(t, existing, g.groups[g.pick]);
+                        } else setVerifyPanel({ ...base, step: 'choose' });
+                    } else {
+                        // fallback: the full dictionary list, as before
+                        let pre = 0;
+                        if (existing && existing.context) {
+                            try { const pick = await aiAsk(pickSensePrompt(t, senses, existing), true); pre = Math.max(0, (Number(pick && pick.sense) || 1) - 1); } catch (e) {}
+                        }
+                        setVerifyPanel({ term: t, existing, step: 'choose', options: senses, hiddenOpts: [], showAll: false, choice: Math.min(pre, senses.length - 1) });
                     }
-                    setVerifyPanel({ term: t, existing, step: 'choose', senses, choice: Math.min(pre, senses.length - 1) });
                 } else {
                     runVerifyPanel(t, existing, senses.length ? 0 : null);
                 }
             }
-            async function runVerifyPanel(t, existing, senseIndex) {
+            async function runVerifyPanel(t, existing, senseSel) {
                 setVerifyPanel(p => ({ ...(p || {}), term: t, existing, step: 'working' }));
                 try {
                     let flaggedFields = [];
                     try { flaggedFields = (JSON.parse((existing && existing.verify_notes) || '[]') || []).map(i => i.field); } catch (e) {}
                     const keep = ['family', 'synonyms', 'context', 'usage_level'].filter(k => existing && existing[k] && !flaggedFields.includes(k));
-                    const r = await enrichWord(t, existing || {}, aiAsk, { senseIndex, keep });
-                    // 🆕 V17.16: synonyms go into the two-column editor, with a per-word second opinion
+                    const r = await enrichWord(t, existing || {}, aiAsk, { senseIndex: typeof senseSel === 'number' ? senseSel : null, senseObj: senseSel && typeof senseSel === 'object' ? senseSel : null, keep });
+                    // 🆕 V17.17: synonyms go into the two-column editor, with a per-word second opinion
                     const current = splitSyn(existing && existing.synonyms);
                     const proposed = splitSyn(r.proposals && r.proposals.synonyms);
                     const lowIn = (arr, x) => arr.some(a => a.toLowerCase() === x.toLowerCase());
-                    const suggestions = proposed.filter(x => !lowIn(current, x)).map(term => ({ term, why: 'proposed by the AI fill' }));
+                    const suggestions = proposed.filter(x => !lowIn(current, x)).map(term => ({ term, why: '' }));
                     const checkRemoved = (r.check && r.check.removed) || [];
                     const synKept = (r.kept || []).includes('synonyms');
                     const removals = current.filter(c => lowIn(checkRemoved, c) || (!synKept && proposed.length && !lowIn(proposed, c)))
-                        .map(term => ({ term, why: lowIn(checkRemoved, term) ? 'the check says it is not exact for this meaning' : 'not in the AI\'s list for this meaning' }));
+                        .map(term => ({ term, why: lowIn(checkRemoved, term) ? 'not exact for this meaning' : 'not in the AI\'s list for this meaning' }));
                     let verdicts = new Map(), by = '', dict = new Set();
                     if (current.length || suggestions.length) {
                         try {
@@ -6077,7 +6089,7 @@ Return ONLY the JSON object.`;
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
                     if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.16', tables };
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.17', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
@@ -6438,7 +6450,7 @@ Return ONLY the JSON object.`;
                 const { items, skipped } = parseProposals(parsed, byId, FAMILIES);
                 for (const b of badIds) skipped.push({ id: b, reason: 'mistyped id (the external AI changed it) — ask it again for this word' });
                 if (!items.length) return { error: `Nothing applicable.\n\n${skipped.map(x => `${x.word || x.id}: ${x.reason}`).slice(0, 8).join('\n')}`, skipped };
-                // 🆕 V17.16: shape each word for the two-column editor
+                // 🆕 V17.17: shape each word for the two-column editor
                 for (const it of items) {
                     it.current = splitSyn(it.record.synonyms);
                     it.removals = it.ops.filter(o => o.type === 'remove').map(o => ({ term: o.term, why: o.why }));
@@ -6450,7 +6462,7 @@ Return ONLY the JSON object.`;
                 const secondOpinionError = await addSecondOpinion(items);
                 return { items, changes: items.flatMap(it => it.ops), skipped, secondOpinionError, answers, badIds };
             }
-            // 🆕 V17.16: "is X an exact synonym here?" for every term of every word, then the starting Final column
+            // 🆕 V17.17: "is X an exact synonym here?" for every term of every word, then the starting Final column
             async function addSecondOpinion(items) {
                 let err = '';
                 for (const it of items) { it.verdicts = new Map(); it.by = ''; it.dict = it.dict || new Set(); }
@@ -6491,7 +6503,7 @@ Return ONLY the JSON object.`;
 
             async function applyReviewChanges() {
                 if (!reviewPreview?.items) return;
-                // 🆕 V17.16: what the two-column editor shows as Final is what gets saved
+                // 🆕 V17.17: what the two-column editor shows as Final is what gets saved
                 const byRecord = new Map();
                 let opsChosen = 0;
                 for (const it of reviewPreview.items) {
@@ -8097,7 +8109,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.16</span>
+                                        English Booster <span className="version-text">v17.17</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -9375,7 +9387,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                 /* ── step 2: preview before writing ── */
                                 ) : reviewPreview?.items ? (
                                     <div className="mt-4">
-                                        {/* 🆕 V17.16: one card per word — synonyms in two columns, example and family as a choice */}
+                                        {/* 🆕 V17.17: one card per word — synonyms in two columns, example and family as a choice */}
                                         <p className="text-slate-300 text-sm mb-1">{reviewPreview.items.length} word{reviewPreview.items.length === 1 ? '' : 's'} with proposals. The <b className="text-teal-300">Final</b> column is what will be saved — click or drag words to move them.</p>
                                         {reviewPreview.answers > 1 && <p className="text-xs text-sky-300">ℹ The paste had {reviewPreview.answers} answers: the last one is used.</p>}
                                         {reviewPreview.badIds && reviewPreview.badIds.length > 0 && <p className="text-xs text-orange-300">⚠ Mistyped id{reviewPreview.badIds.length > 1 ? 's' : ''} left out: {reviewPreview.badIds.join(', ')}</p>}
@@ -9397,7 +9409,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                                 <span className="text-xs"><span className="text-slate-400">{lab}{val === 'new' && problem ? ` (${problem})` : ''}: </span><span className={val === 'new' ? 'text-green-200' : 'text-slate-200'}>{txt}</span></span>
                                                             </label>
                                                         ))}
-                                                        <div className="text-[11px] text-slate-400 px-2">{why ? <>External AI: {why}</> : null}{ok === true ? <span className="text-green-400"> · ✓ {it.by} agrees</span> : ok === false ? <span className="text-amber-300"> · ⚠ {it.by} disagrees{it.ctxWhy && key === 'ctx' ? `: ${it.ctxWhy}` : ''}</span> : null}</div>
+                                                        <div className="text-[11px] text-slate-400 px-2">{why ? <>Proposal: {why}</> : null}{ok === false ? <span className="text-amber-300 block">⚠ App's check{it.by ? ` (${it.by})` : ''} disagrees{it.ctxWhy && key === 'ctx' ? `: ${it.ctxWhy}` : ''}</span> : null}</div>
                                                     </div>
                                                 );
                                                 return (
@@ -9407,8 +9419,8 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                         {(it.removals.length > 0 || it.suggestions.length > 0) && (
                                                             <div className="mt-1">
                                                                 <div className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">Synonyms</div>
-                                                                <SynonymMerge current={it.current} suggestions={it.suggestions} removals={it.removals} verdicts={it.verdicts} by={it.by || 'second opinion'} source="External AI"
-                                                                    dict={it.dict || new Set()} final={st.final} onChange={f => setSt({ final: f })} />
+                                                                <SynonymMerge current={it.current} suggestions={it.suggestions} removals={it.removals} verdicts={it.verdicts} by={it.by} source="Proposal"
+                                                                    term={it.word} context={it.record.context} dict={it.dict || new Set()} final={st.final} onChange={f => setSt({ final: f })} />
                                                             </div>
                                                         )}
                                                         {it.ctxOp && choice('Example (context)', 'ctx', it.record.context, it.ctxOp.next, it.ctxOp.why, it.ctxOk, it.ctxOp.problem)}
@@ -9447,7 +9459,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 setReviewBusy(false);
                                                 if (result.error) { alert('⚠️ ' + result.error); return; }
                                                 const ticked = {};
-                                                (result.items || []).forEach(it => { ticked[it.id] = { ...it.initial }; }); // 🆕 V17.16: editor state per word
+                                                (result.items || []).forEach(it => { ticked[it.id] = { ...it.initial }; }); // 🆕 V17.17: editor state per word
                                                 setReviewChecked(ticked);
                                                 setReviewPreview(result);
                                             }}
@@ -13726,7 +13738,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     <>
                                         <div className="text-[11px] uppercase font-black text-slate-400 tracking-widest">Which meaning do you want to learn?</div>
                                         <div className="space-y-2">
-                                            {verifyPanel.senses.map((sn, i) => (
+                                            {[...verifyPanel.options, ...(verifyPanel.showAll ? verifyPanel.hiddenOpts : [])].map((sn, i) => (
                                                 <button key={i} onClick={() => setVerifyPanel(p => ({ ...p, choice: i }))}
                                                     className={`w-full text-left p-3 rounded-xl border ${verifyPanel.choice === i ? 'border-teal-400 bg-teal-900/30' : 'border-white/10 bg-slate-800/40 hover:border-white/30'}`}>
                                                     <div className="text-slate-100">{verifyPanel.choice === i ? '◉' : '○'} {sn.definition}</div>
@@ -13734,8 +13746,9 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                 </button>
                                             ))}
                                         </div>
-                                        <p className="text-[10px] text-slate-500">Source: Wiktionary. {verifyPanel.existing && verifyPanel.existing.context ? 'Preselected: the meaning your current example uses.' : ''}</p>
-                                        <button onClick={() => runVerifyPanel(verifyPanel.term, verifyPanel.existing, verifyPanel.choice)} className="w-full py-3 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase">Next</button>
+                                        {verifyPanel.hiddenOpts.length > 0 && <button type="button" onClick={() => setVerifyPanel(p => ({ ...p, showAll: !p.showAll, choice: p.showAll && p.choice >= p.options.length ? 0 : p.choice }))} className="text-[11px] text-slate-400 hover:text-white underline">{verifyPanel.showAll ? 'Hide the less useful meanings' : `Show all meanings (+${verifyPanel.hiddenOpts.length} grammatical, technical or rare)`}</button>}
+                                        <p className="text-[10px] text-slate-500">Source: Wiktionary (similar meanings grouped). {verifyPanel.existing && verifyPanel.existing.context ? 'Preselected: the meaning your current example uses.' : ''}</p>
+                                        <button onClick={() => runVerifyPanel(verifyPanel.term, verifyPanel.existing, [...verifyPanel.options, ...verifyPanel.hiddenOpts][verifyPanel.choice])} className="w-full py-3 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase">Next</button>
                                     </>
                                 )}
                                 {verifyPanel.step === 'result' && (() => {
@@ -13763,16 +13776,17 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     };
                                     return (
                                         <>
-                                            {r.sense && <div className="text-xs text-slate-400">Meaning: <span className="text-slate-200">{r.sense.definition}</span> <span className="text-slate-500">({r.sense.pos})</span></div>}
+                                            {r.sense && <div className="text-xs text-slate-400">Meaning: <span className="text-slate-200">{r.sense.definition}</span> <span className="text-slate-500">({r.sense.pos})</span>{verifyPanel.options && verifyPanel.options.length + verifyPanel.hiddenOpts.length > 1 && <> · <button type="button" onClick={() => setVerifyPanel(p => ({ ...p, step: 'choose' }))} className="text-teal-300 hover:text-white font-bold underline">change</button></>}</div>}
                                             <Row label="Family" k="family">
                                                 <select value={ed.family || ''} onChange={e => setEd('family', e.target.value)} className="w-full mt-1 p-2 rounded-lg font-bold">{WORD_FAMILIES.map(f => <option key={f} value={f}>{f}</option>)}</select>
                                             </Row>
-                                            {/* 🆕 V17.16: synonyms in two columns — Final is what Accept puts in the form */}
+                                            {/* 🆕 V17.17: synonyms in two columns — Final is what Accept puts in the form */}
                                             <div>
                                                 <div className="flex items-center justify-between mb-1"><span className="text-[11px] uppercase font-black text-slate-300 tracking-widest">Synonyms</span><span className="text-[11px] text-slate-400">click or drag to move</span></div>
                                                 {verifyPanel.merge ? (
                                                     <SynonymMerge current={verifyPanel.merge.current} suggestions={verifyPanel.merge.suggestions} removals={verifyPanel.merge.removals}
-                                                        verdicts={verifyPanel.merge.verdicts} by={verifyPanel.merge.by || 'second opinion'} source="AI fill" dict={verifyPanel.merge.dict}
+                                                        verdicts={verifyPanel.merge.verdicts} by={verifyPanel.merge.by} source="Proposal" dict={verifyPanel.merge.dict}
+                                                        term={verifyPanel.term} meaning={r.sense && r.sense.definition}
                                                         final={verifyPanel.merge.final}
                                                         onChange={f => setVerifyPanel(p => ({ ...p, merge: { ...p.merge, final: f }, edit: { ...p.edit, synonyms: f.join(', ') } }))} />
                                                 ) : <input value={ed.synonyms || ''} onChange={e => setEd('synonyms', e.target.value)} className="w-full mt-1 p-2 rounded-lg" />}
@@ -13792,14 +13806,14 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             <Row label="Context" k="context">
                                                 <textarea value={ed.context || ''} onChange={e => setEd('context', e.target.value)} rows="3" className="w-full mt-1 p-2 rounded-lg" />
                                             </Row>
-                                            <div className={`p-3 rounded-xl border text-xs ${r.check.ok ? 'border-green-500/40 bg-green-900/20 text-green-200' : 'border-orange-500/40 bg-orange-900/20 text-orange-200'}`}>
-                                                {r.check.ok ? `✓ This proposal passed the independent check${(r.check.removed || []).length ? ' (after removing the synonyms marked in red)' : ''}.` : <>⚠ The check still sees a problem — see the notes in orange under each field.{otherIssues.map((i, k) => <div key={k} className="mt-1">• {i.problem}</div>)}</>}
+                                            {(!r.check.ok || flagged.length > 0 || r.senseConfidence === 'low') && <div className="p-3 rounded-xl border text-xs border-orange-500/40 bg-orange-900/20 text-orange-200">
+                                                {!r.check.ok && <>⚠ The check still sees a problem — see the notes in orange under each field.{otherIssues.map((i, k) => <div key={k} className="mt-1">• {i.problem}</div>)}</>}
                                                 {flagged.some(i => i.field === 'you') && <div className="mt-1 text-orange-200">🚩 You flagged this word during practice. Accept (or close) clears the flag.</div>}
                                                 {flagged.filter(i => i.field !== 'you').length > 0 && <div className="mt-1 text-slate-300">Flagged ⚠ in: {[...new Set(flagged.filter(i => i.field !== 'you').map(i => i.field))].join(', ')} (reason under that field). Fields that were fine keep your text.</div>}
                                                 {r.senseConfidence === 'low' && <div className="mt-1">The meaning was chosen with low confidence — please confirm it.</div>}
-                                            </div>
+                                            </div>}
                                             <div className="grid grid-cols-2 gap-2">
-                                                <button onClick={() => (r.senses.length > 1 ? setVerifyPanel(p => ({ ...p, step: 'choose', choice: r.senses.indexOf(r.sense) })) : runVerifyPanel(verifyPanel.term, ex, r.senses.length ? 0 : null))} className="py-3 rounded-2xl bg-slate-700 hover:bg-slate-600 text-white font-black uppercase text-xs">{r.senses.length > 1 ? '↩ Other meaning' : '↻ Try again'}</button>
+                                                <button onClick={() => (r.senses.length > 1 ? setVerifyPanel(p => (p.options ? { ...p, step: 'choose' } : { ...p, step: 'choose', options: r.senses, hiddenOpts: [], showAll: false, choice: Math.max(0, r.senses.indexOf(r.sense)) })) : runVerifyPanel(verifyPanel.term, ex, r.senses.length ? 0 : null))} className="py-3 rounded-2xl bg-slate-700 hover:bg-slate-600 text-white font-black uppercase text-xs">{r.senses.length > 1 ? '↩ Other meaning' : '↻ Try again'}</button>
                                                 <button onClick={acceptVerifyPanel} className="py-3 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-xs">✓ Accept</button>
                                             </div>
                                             <p className="text-[10px] text-slate-500 text-center">Accept fills the form; press Commit changes to save it as ✅ verified by you.</p>

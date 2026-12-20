@@ -103,6 +103,43 @@ Which meaning should a C1 learner study? If an existing example sentence is give
 Reply ONLY with JSON: {"sense": <number>, "confidence": "high"|"low"}`;
 }
 
+/** 🆕 V17.17: group near-identical dictionary meanings, hide grammatical/technical/rare ones,
+ *  and say whether the example sentence settles the meaning. */
+export function senseGroupPrompt(term, senses, existing) {
+    return `Word or expression: "${term}"
+${existing && existing.context ? `Learner's example sentence: "${existing.context}"\n` : ''}
+Dictionary meanings:
+${sensesText(senses)}
+
+A C1 learner must choose which meaning to study. Simplify this list:
+1. GROUP meanings that are practically the same for a learner (e.g. "a beating, especially a severe one" and "a heavy defeat" are one meaning). Keep meanings apart only when they are really different (noun vs verb, or clearly different senses).
+2. HIDE meanings a learner would not study: grammatical entries ("present participle of…", "plural of…"), technical/jargon senses, and rare, dated or dialect senses.
+3. For each group write a short, clear label (max 10 words).
+4. If an example sentence is given and it clearly uses one group, give that group as "pick" and "clear": true. Otherwise pick the most common useful group and "clear": false.
+Reply ONLY with JSON: {"groups":[{"senses":[<numbers>],"label":"..."}],"hidden":[<numbers>],"pick":<group number from 1>,"clear":true|false}`;
+}
+
+/** Turn the AI's grouping into merged meanings (one sense object per group). */
+export function applySenseGroups(senses, raw) {
+    const n = senses.length;
+    const valid = x => Number.isInteger(x) && x >= 1 && x <= n;
+    const used = new Set();
+    const groups = [];
+    for (const g of (raw && Array.isArray(raw.groups) ? raw.groups : [])) {
+        const ids = (Array.isArray(g.senses) ? g.senses : []).map(Number).filter(x => valid(x) && !used.has(x));
+        if (!ids.length) continue;
+        ids.forEach(x => used.add(x));
+        const members = ids.map(x => senses[x - 1]);
+        const syn = [];
+        members.forEach(m => (m.synonyms || []).forEach(t => { if (!syn.some(y => y.toLowerCase() === t.toLowerCase())) syn.push(t); }));
+        groups.push({ pos: members[0].pos, definition: String(g.label || members[0].definition).trim(), synonyms: syn, members });
+    }
+    if (!groups.length) return null;
+    const hidden = senses.filter((_, i) => !used.has(i + 1));
+    const pick = Math.max(0, Math.min(groups.length - 1, (Number(raw.pick) || 1) - 1));
+    return { groups, hidden, pick, clear: raw.clear === true };
+}
+
 /** Prompt: generate the fields for ONE chosen meaning. */
 export function generatePrompt(term, sense, existing) {
     return `You are an expert British English lexicographer writing a vocabulary card for a C1 learner.
@@ -144,10 +181,11 @@ export function cleanSynonyms(list, term) {
  * Full fill for one word. `ask(prompt, json)` is the app's AI call (Groq first, Gemini fallback).
  * `chooseSense(senses)` is optional: when given (guided ✨), the learner picks; otherwise the AI does.
  */
-export async function enrichWord(term, existing, ask, { senseIndex = null, keep = [] } = {}) {
+export async function enrichWord(term, existing, ask, { senseIndex = null, senseObj = null, keep = [] } = {}) {
     const senses = await lookupMeanings(term);
     let sense = null, senseConfidence = 'none';
-    if (senses.length === 1) { sense = senses[0]; senseConfidence = 'high'; }
+    if (senseObj) { sense = senseObj; senseConfidence = 'user'; }
+    else if (senses.length === 1) { sense = senses[0]; senseConfidence = 'high'; }
     else if (senses.length > 1) {
         if (senseIndex != null) { sense = senses[senseIndex]; senseConfidence = 'user'; }
         else {
