@@ -13,7 +13,7 @@ const VERDICT = {
 const DAY = 86400000;
 const inDays = iso => { const d = Math.round((new Date(iso).getTime() - Date.now()) / DAY); return d <= 1 ? 'tomorrow' : `in ${d} days`; };
 
-export default function FixIt({ supabase, aiAsk, inSession, onClose, limit = SESSION }) {
+export default function FixIt({ supabase, aiAsk, inSession, onClose, limit = SESSION, onlyIds = null }) {
     const [rows, setRows] = useState(null);
     const [extra, setExtra] = useState(false);     // practising beyond what's due
     const [idx, setIdx] = useState(0);
@@ -38,10 +38,15 @@ export default function FixIt({ supabase, aiAsk, inSession, onClose, limit = SES
     useEffect(() => { load(false); }, []);
     async function load(anyway) {
         setExtra(anyway);
-        let q = anyway
-            ? supabase.from('mistakes').select('*').is('deleted_at', null).is('mastered_at', null).order('due', { ascending: true, nullsFirst: true })
-            : dueQuery(supabase).order('count', { ascending: false }).order('due', { ascending: true, nullsFirst: true });
-        const { data, error } = await q.limit(limit);
+        // 🆕 V17.20: ▶ on one mistake practises just that one; otherwise 🔴 critical first, then the most repeated
+        const build = withPriority => {
+            if (onlyIds && onlyIds.length) return supabase.from('mistakes').select('*').in('id', onlyIds);
+            let q = anyway ? supabase.from('mistakes').select('*').is('deleted_at', null).is('mastered_at', null) : dueQuery(supabase);
+            if (withPriority) q = q.order('priority', { ascending: false, nullsFirst: false });
+            return (anyway ? q.order('due', { ascending: true, nullsFirst: true }) : q.order('count', { ascending: false }).order('due', { ascending: true, nullsFirst: true })).limit(limit);
+        };
+        let { data, error } = await build(true);
+        if (error && /priority/.test(error.message || '')) ({ data, error } = await build(false));
         if (error) { setErr(error.message); setRows([]); return; }
         formatsRef.current = (data || []).map(fixFormat);
         setRows(data || []); setIdx(0); setLoadId(n => n + 1);
@@ -126,6 +131,16 @@ export default function FixIt({ supabase, aiAsk, inSession, onClose, limit = SES
         </div>
     );
 
+    if (finished && !results.length) return (
+        <div className="w-full max-w-2xl mx-auto space-y-4 text-center">
+            {header}
+            <p className="text-slate-200">You skipped all of them. They stay in the list for next time.</p>
+            <div className="grid grid-cols-2 gap-2">
+                <button onClick={() => { setFinished(false); setIdx(0); setLoadId(n => n + 1); }} className="py-4 rounded-2xl bg-slate-700 hover:bg-slate-600 text-white font-black">↺ Start again</button>
+                <button onClick={onClose} className="py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black">{inSession ? 'Continue ▶' : 'Close'}</button>
+            </div>
+        </div>
+    );
     if (finished) {
         const fixed = results.filter(r => r.verdict === 'correct').length;
         const mastered = results.filter(r => r.mastered);

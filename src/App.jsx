@@ -1519,7 +1519,7 @@ WRITTEN CHAT RULES:
                 const parts = liveMode === 'text'
                     ? (liveCardsRef.current || []).flatMap(c => (c.messages || []).filter(m => m.role === 'user').map(m => m.text))
                     : (liveTranscript || []).filter(t => t.role === 'user').map(t => t.text);
-                return parts.filter(Boolean).join(' ').slice(0, 3000);
+                return parts.filter(Boolean).join('\n').slice(0, 3000); // V17.20: one turn per line (each mistake keeps only its own sentence)
             }
             // 🆕 V17.01: in Today's session the app keeps the tutor on track until every word is used
             const coachRef = useRef({ wrap: false, done: false });
@@ -1721,7 +1721,7 @@ WRITTEN CHAT RULES:
                     setLiveEval(prev => ({ ...prev, saving: false, saved: ok, failed: items.length - ok }));
                     if (liveMode === 'voice' || voiceSwapRef.current) localStorage.setItem('talk_voice_done', localDay()); // 🆕 V16.3
                     voiceSwapRef.current = false;
-                    if (todayRunRef.current) { sessionMistakesRef.current = { text: talkLearnerText(), target: (liveWordsRef.current || []).map(w => w.vocabulary).join(', ') }; setTimeout(() => closeLiveModal(), 900); } // 🆕 V17.0: next step
+                    if (todayRunRef.current) { sessionMistakesRef.current = { text: talkLearnerText(), voice: liveMode !== 'text', target: (liveWordsRef.current || []).map(w => w.vocabulary).join(', ') }; setTimeout(() => closeLiveModal(), 900); } // 🆕 V17.0: next step
                     else loadToday();
                     return;
                 }
@@ -2374,6 +2374,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
                 supabase.from('mistakes').select('id').limit(1).then(({ error }) => {
                     setMistakesState(error ? 'missing' : 'ready');
                     if (!error) supabase.from('mistakes').select('context').limit(1).then(r => setMistakesContextReady(!r.error));
+                    if (!error) supabase.from('mistakes').select('priority').limit(1).then(r => setMistakesPriorityReady(!r.error));
                 });
             }, [supabase]);
             // 🆕 V17.05: detect the C1 bank table
@@ -2598,9 +2599,14 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const [c1State, setC1State] = useState('checking'); // 🆕 V17.05: is the c1_items table there?
             const [mistakesState, setMistakesState] = useState('checking'); // 🆕 V17.07
             const [mistakesAutoSave, setMistakesAutoSave] = useState(() => localStorage.getItem('mistakes_autosave') === 'on');
+            const [mistakesPriorityReady, setMistakesPriorityReady] = useState(null); // 🆕 V17.20: has the "priority" column?
             const [mistakesContextReady, setMistakesContextReady] = useState(null); // 🆕 V17.11: has the "context" column?
             const sessionMistakesRef = useRef(null); // 🆕 V17.07: Talk text in Today, shown on the screen between steps
             const [showFixIt, setShowFixIt] = useState(false); // 🆕 V17.08
+            const [keyWordIds, setKeyWordIds] = useState(null);
+            const [c1Reload, setC1Reload] = useState(0);
+            const [mistakesReload, setMistakesReload] = useState(0); // 🆕 V17.20: ▶ from the C1 Exam list
+            const [fixIds, setFixIds] = useState(null);         // 🆕 V17.20: ▶ one mistake from My mistakes
             const [fixInSession, setFixInSession] = useState(false); // 🆕 V17.11
             const [mistakesDue, setMistakesDue] = useState(0);
             async function refreshMistakesDue() {
@@ -6097,7 +6103,7 @@ Return ONLY the JSON object.`;
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
                     if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.19', tables };
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.20', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
@@ -6139,7 +6145,10 @@ Return ONLY the JSON object.`;
                                 mistakeRows = parsedData.tables.mistakes || null;
                                 parsedData = parsedData.tables.vocabulary_v4 || [];
                             } else if (parsedData && !Array.isArray(parsedData) && parsedData.items) {
-                                alert('This file holds C1 bank questions. Import it from 🎓 C1 Bank → 📥 Import questions.');
+                                // V17.20: the C1 Exam view has no import button any more → questions files are imported here
+                                if (c1State !== 'ready') { alert('Create the C1 Exam table first (🎓 C1 Exam shows the SQL).'); return; }
+                                try { const r = await importC1Rows(supabase, itemsFromFile(parsedData)); alert(`✅ C1 Exam: ${r.added} question(s) added${r.skipped ? `, ${r.skipped} were already there` : ''}.`); }
+                                catch (err) { alert('❌ Import failed: ' + (err.message || err)); }
                                 return;
                             }
                         } else {
@@ -6265,7 +6274,7 @@ Return ONLY the JSON object.`;
                         }
                         let c1Msg = '';
                         if (c1Rows && c1Rows.length) {
-                            if (c1State !== 'ready') c1Msg = `\n⚠ ${c1Rows.length} C1 bank questions were not restored: create the C1 bank table first (🎓 C1 Bank shows the SQL), then import again.`;
+                            if (c1State !== 'ready') c1Msg = `\n⚠ ${c1Rows.length} C1 Exam questions were not restored: create the C1 bank table first (🎓 C1 Exam shows the SQL), then import again.`;
                             else {
                                 const r = await importC1Rows(supabase, itemsFromFile(c1Rows));
                                 c1Msg = `\n• ${r.added.toLocaleString()} C1 bank questions restored${r.skipped ? ` (${r.skipped} were already there)` : ''}`;
@@ -8105,7 +8114,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                         {/* 🆕 V17.11: the three bases, in the header corner (they no longer take room above the list) */}
                             <div className="relative z-40 flex justify-center px-2 pb-1 sm:p-0 sm:absolute sm:top-11 sm:right-3 lg:top-12 lg:right-5">
                                 <div className="flex gap-0.5 p-0.5 rounded-full bg-slate-800/80 border border-white/10" onClick={refreshMistakesDue}>
-                                    {[['vocab', '📚', 'My vocabulary'], ['c1', '🎓', 'C1 Bank'], ['mistakes', '🩹', 'My mistakes']].map(([k, ic, label]) => (
+                                    {[['vocab', '📚', 'My vocabulary'], ['c1', '🎓', 'C1 Exam'], ['mistakes', '🩹', 'My mistakes']].map(([k, ic, label]) => (
                                         <button key={k} onClick={() => setMainView(k)} title={label}
                                             className={`px-2.5 py-1 rounded-full text-[11px] lg:text-xs font-black whitespace-nowrap transition-colors ${mainView === k ? 'bg-teal-600 text-white' : 'text-slate-300 hover:bg-white/5'}`}>{ic} {label}{k === 'mistakes' && mistakesDue > 0 ? ` · ${mistakesDue}` : ''}</button>
                                     ))}
@@ -8151,7 +8160,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.19</span>
+                                        English Booster <span className="version-text">v17.20</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -8336,9 +8345,9 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     <main className="w-full mx-auto px-3 sm:px-6 flex-1 overflow-hidden py-4 sm:py-6 flex flex-col gap-3">
                         {mainView === 'c1' ? (
-                            <div className="flex-1 min-h-0"><C1Bank supabase={supabase} state={c1State} onPractise={() => setShowKeyWord(true)} /></div>
+                            <div className="flex-1 min-h-0"><C1Bank key={c1Reload} supabase={supabase} state={c1State} onPractise={ids => { setKeyWordIds(ids && ids.length ? ids : null); setShowKeyWord(true); }} /></div>
                         ) : mainView === 'mistakes' ? (
-                            <div className="flex-1 min-h-0"><MistakesView supabase={supabase} state={mistakesState} contextReady={mistakesContextReady} onPractise={() => setShowFixIt(true)} /></div>
+                            <div className="flex-1 min-h-0"><MistakesView key={mistakesReload} supabase={supabase} state={mistakesState} contextReady={mistakesContextReady} priorityReady={mistakesPriorityReady} onPractise={ids => { setFixIds(ids && ids.length ? ids : null); setShowFixIt(true); }} /></div>
                         ) : (
                         <div className="flex-1 min-h-0">
 
@@ -12172,15 +12181,15 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     {showFixIt && (
                         <div className={`fixed inset-0 bg-black/95 z-[100] ${sessionOn ? 'pt-16' : ''} flex items-start sm:items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto`}>
                             <div className="w-full my-2 sm:my-8">
-                                <FixIt supabase={supabase} aiAsk={aiAsk} inSession={fixInSession} limit={fixInSession ? 5 : 8}
-                                    onClose={() => { setShowFixIt(false); setFixInSession(false); refreshMistakesDue(); }} />
+                                <FixIt supabase={supabase} aiAsk={aiAsk} inSession={fixInSession} limit={fixInSession ? 5 : 8} onlyIds={fixInSession ? null : fixIds}
+                                    onClose={() => { setShowFixIt(false); setFixInSession(false); setFixIds(null); refreshMistakesDue(); setMistakesReload(n => n + 1); }} />
                             </div>
                         </div>
                     )}
                     {showKeyWord && (
                         <div className="fixed inset-0 bg-black/95 z-[100] flex items-start sm:items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
                             <div className="w-full my-2 sm:my-8">
-                                <KeyWord supabase={supabase} aiAsk={aiAsk} onClose={() => setShowKeyWord(false)} />
+                                <KeyWord supabase={supabase} aiAsk={aiAsk} presetIds={keyWordIds} onClose={() => { setShowKeyWord(false); setKeyWordIds(null); if (mainView === 'c1') setC1Reload(n => n + 1); }} />
                             </div>
                         </div>
                     )}
@@ -12197,7 +12206,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                     onClose={() => { setShowMySentence(false); setMySentenceWords([]); if (!todayRunRef.current) setShowExercisesModal(true); }}
                                     onEdit={w => { setEditingWord(w); setOriginalEditData({ ...w }); setShowAddModal(true); }}
                                     onDictionary={word => { setSelectedWordForDict(word); setShowDictionaryModal(true); }}
-                                    renderMistakes={p => <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} exercise="my_sentence" {...p} />}
+                                    renderMistakes={p => <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} withPriority={mistakesPriorityReady} exercise="my_sentence" {...p} />}
                                 />
                             </div>
                         </div>
@@ -12573,7 +12582,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             </div>
                                         )}
                                         {/* 🆕 V17.07 */}
-                                        {translationAIResult && <MistakesPanel key={'tr' + translationIndex + '|' + translationInput} supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} exercise="translation"
+                                        {translationAIResult && <MistakesPanel key={'tr' + translationIndex + '|' + translationInput} supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} withPriority={mistakesPriorityReady} exercise="translation"
                                             text={translationInput} context={translationSpanish} target={translationWords[translationIndex] && translationWords[translationIndex].vocabulary} wordId={translationWords[translationIndex] && translationWords[translationIndex].id} />}
                                         
                                         {/* Next button */}
@@ -12874,7 +12883,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                         )}
 
                                         {/* 🆕 V17.07 */}
-                                        <div className="mb-6"><MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} exercise="writing"
+                                        <div className="mb-6"><MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} withPriority={mistakesPriorityReady} exercise="writing"
                                             text={writingText} target={(writingWords || []).map(w => w.vocabulary).join(', ')} context={`Write a paragraph using: ${(writingWords || []).map(w => w.vocabulary).join(', ')}`} /></div>
 
                                         {/* Action buttons */}
@@ -13545,7 +13554,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     })}
                                                 </div>
                                                 {/* 🆕 V17.07 */}
-                                                {!todayRunRef.current && <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} exercise="talk"
+                                                {!todayRunRef.current && <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} withPriority={mistakesPriorityReady} exercise="talk" voice={liveMode !== 'text'}
                                                     text={talkLearnerText()} target={(liveWordsRef.current || []).map(w => w.vocabulary).join(', ')} context={`Conversation with the tutor practising: ${(liveWordsRef.current || []).map(w => w.vocabulary).join(', ')}`} />}
                                                 {liveEval.saved !== undefined ? (
                                                     <div className="flex flex-col gap-3">
@@ -13979,7 +13988,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             </div>
                                         )}
                                         {v.talkMistakes && v.talkMistakes.text && (
-                                            <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} exercise="talk" text={v.talkMistakes.text} target={v.talkMistakes.target} context={`Conversation with the tutor practising: ${v.talkMistakes.target}`} />
+                                            <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} withPriority={mistakesPriorityReady} exercise="talk" voice={!!v.talkMistakes.voice} text={v.talkMistakes.text} target={v.talkMistakes.target} context={`Conversation with the tutor practising: ${v.talkMistakes.target}`} />
                                         )}
                                         {ok && v.timeUp && (
                                             <div className="eb-anim p-4 rounded-2xl bg-orange-900/30 border border-orange-500/40 text-orange-100" style={{ animation: 'ebPop .4s .3s ease-out both' }}>
@@ -14047,7 +14056,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             <div className="font-black text-white text-xl">{v.t.streak} day{v.t.streak === 1 ? '' : 's'} in a row</div>
                                         </div>
                                         {v.talkMistakes && v.talkMistakes.text && (
-                                            <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} exercise="talk" text={v.talkMistakes.text} target={v.talkMistakes.target} context={`Conversation with the tutor practising: ${v.talkMistakes.target}`} />
+                                            <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} withPriority={mistakesPriorityReady} exercise="talk" voice={!!v.talkMistakes.voice} text={v.talkMistakes.text} target={v.talkMistakes.target} context={`Conversation with the tutor practising: ${v.talkMistakes.target}`} />
                                         )}
                                         <div className="eb-anim space-y-2" style={{ animation: 'ebPop .4s .65s ease-out both' }}>
                                             {mistakesDue > 0 && <button onClick={() => { closeSessionScreen(); setShowFixIt(true); }} className="w-full py-4 rounded-2xl bg-orange-700 hover:bg-orange-600 text-white font-black">🩹 Fix {mistakesDue} mistake{mistakesDue > 1 ? 's' : ''} (~{Math.max(2, Math.round(mistakesDue * 0.6))} min)</button>}
