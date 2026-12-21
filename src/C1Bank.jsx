@@ -1,9 +1,8 @@
-// 🆕 V17.05: 🎓 C1 Bank — Cambridge questions, separate from the personal vocabulary list
+// 🆕 V17.05: 🎓 C1 Exam (was "C1 Bank") — Cambridge questions, separate from the personal vocabulary list
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { C1_PARTS, C1_SQL, whenText, checkItem, TAGS } from './keyWord.js';
 
-const PAGE = 50;
 
 /** Rows to insert from an import file: { items: [...] }, an array, or a full app backup. */
 export function itemsFromFile(parsed) {
@@ -104,57 +103,54 @@ export async function importC1Rows(supabase, incoming) {
     return { added: fresh.length, skipped: incoming.length - fresh.length };
 }
 
+const DAYMS = 86400000;
+const endOfToday = () => { const d = new Date(); d.setHours(23, 59, 59, 999); return d.getTime(); };
+/** 🆕 V17.20: status of a question from its review data */
+export function c1Status(r) {
+    if (!r.attempts) return 'new';
+    if (r.due && new Date(r.due).getTime() <= endOfToday()) return 'due';
+    if ((Number(r.stability) || 0) >= 10 && r.last_marks === 2) return 'learnt';
+    return 'learning';
+}
+const STATUS = { new: ['🆕 Not done', 'text-slate-200'], due: ['🔁 Due today', 'text-orange-300'], learning: ['📈 Learning', 'text-sky-300'], learnt: ['✅ Learnt', 'text-green-300'] };
+const SOURCES = { test: '📘 Official tests', example: '📗 Examples', ai: '✨ Made by AI' };
+const srcOf = r => r.source === 'ai' ? 'ai' : /^test/i.test(r.ref || '') ? 'test' : 'example';
+const marksCls = v => v === 2 ? 'text-green-300' : v === 1 ? 'text-yellow-300' : 'text-red-300';
+const FILTERS0 = { search: '', fav: false, src: '', status: '', tag: '', sort: 'ref' };
+
+// 🆕 V17.20: 🎓 C1 Exam — the list as a table (filters, counter, 🧹, ⭐, ▶ practise the filtered questions)
 export default function C1Bank({ supabase, state, onPractise }) {
     const [part, setPart] = useState(4);
-    const [source, setSource] = useState('all');
-    const [onlySaved, setOnlySaved] = useState(false);
-    const [search, setSearch] = useState('');
-    const [rows, setRows] = useState([]);
-    const [count, setCount] = useState(0);
-    const [page, setPage] = useState(0);
-    const [loading, setLoading] = useState(false);
+    const [all, setAll] = useState(null);
+    const [f, setF] = useState(FILTERS0);
     const [open, setOpen] = useState(null);
+    const [showAns, setShowAns] = useState(false);
     const [msg, setMsg] = useState('');
-    const [editing, setEditing] = useState(null); // V17.06
+    const [editing, setEditing] = useState(null);
+    const set = (k, v) => setF(prev => ({ ...prev, [k]: v }));
 
-    useEffect(() => { if (state === 'ready') load(0); }, [state, part, source, onlySaved, search]);
-
-    async function load(p) {
-        setLoading(true);
-        let q = supabase.from('c1_items').select('*', { count: 'exact' }).eq('part', part).is('deleted_at', null);
-        if (source !== 'all') q = q.eq('source', source);
-        if (onlySaved) q = q.eq('saved', true);
-        if (search.trim()) q = q.ilike('data->>first', `%${search.trim()}%`);
-        const { data, count: c, error } = await q.order('id', { ascending: true }).range(p * PAGE, p * PAGE + PAGE - 1);
-        setLoading(false);
-        if (error) { setMsg('❌ ' + error.message); return; }
-        setRows(prev => p === 0 ? (data || []) : [...prev, ...(data || [])]);
-        setCount(c || 0); setPage(p);
+    useEffect(() => { if (state === 'ready') load(); }, [state, part]);
+    async function load() {
+        setAll(null);
+        const out = [];
+        for (let from = 0; ; from += 1000) {
+            const { data, error } = await supabase.from('c1_items').select('*').eq('part', part).is('deleted_at', null).order('id', { ascending: true }).range(from, from + 999);
+            if (error) { setMsg('❌ ' + error.message); setAll([]); return; }
+            out.push(...(data || []));
+            if (!data || data.length < 1000) break;
+        }
+        setAll(out);
     }
-
-    async function importFile(e) {
-        const file = e.target.files && e.target.files[0];
-        e.target.value = '';
-        if (!file) return;
-        try {
-            const parsed = JSON.parse(await file.text());
-            const incoming = itemsFromFile(parsed);
-            if (!incoming.length) { setMsg('No questions found in that file.'); return; }
-            const { added, skipped } = await importC1Rows(supabase, incoming);
-            setMsg(`✅ Imported ${added} question${added === 1 ? '' : 's'}${skipped ? ` (${skipped} were already in the bank)` : ''}.`);
-            load(0);
-        } catch (err) { setMsg('❌ Import failed: ' + (err.message || err)); }
-    }
-
     async function patch(row, p) {
-        setRows(prev => prev.map(r => r.id === row.id ? { ...r, ...p } : r));
-        await supabase.from('c1_items').update(p).eq('id', row.id);
+        setAll(prev => prev.map(r => r.id === row.id ? { ...r, ...p } : r));
+        const { error } = await supabase.from('c1_items').update(p).eq('id', row.id);
+        if (error) setMsg('❌ ' + error.message);
     }
 
     if (state === 'missing') return (
         <div className="glass-card rounded-2xl p-6 max-w-3xl mx-auto space-y-3">
-            <h2 className="text-xl font-black text-white">🎓 C1 Bank — one step first</h2>
-            <p className="text-sm text-slate-300">The bank needs its own table in Supabase. Copy this SQL, paste it in Supabase → SQL Editor and press Run. Then reload the app.</p>
+            <h2 className="text-xl font-black text-white">🎓 C1 Exam — one step first</h2>
+            <p className="text-sm text-slate-300">The questions need their own table in Supabase. Copy this SQL, paste it in Supabase → SQL Editor and press Run. Then reload the app.</p>
             <pre className="text-[11px] p-3 rounded-xl bg-slate-900 text-slate-300 overflow-x-auto whitespace-pre-wrap max-h-72">{C1_SQL}</pre>
             <button onClick={() => navigator.clipboard && navigator.clipboard.writeText(C1_SQL)} className="px-4 py-2 text-sm font-bold rounded-lg bg-teal-700 text-white">📋 Copy SQL</button>
         </div>
@@ -162,6 +158,38 @@ export default function C1Bank({ supabase, state, onPractise }) {
     if (state !== 'ready') return <div className="text-center text-slate-400 py-10">Loading…</div>;
 
     const partInfo = C1_PARTS.find(p => p.part === part);
+    const rows = all || [];
+    const tags = [...new Set(rows.flatMap(r => r.tags || []))].sort();
+    const q = f.search.trim().toLowerCase();
+    let list = rows.filter(r => {
+        const d = r.data || {};
+        return (!q || `${d.first} ${d.key} ${d.before} ${d.after}`.toLowerCase().includes(q)) && (!f.fav || r.saved)
+            && (!f.src || srcOf(r) === f.src) && (!f.status || c1Status(r) === f.status) && (!f.tag || (r.tags || []).includes(f.tag));
+    });
+    if (f.sort === 'worst') list = [...list].sort((a, b) => (a.attempts ? a.best_marks ?? 0 : 9) - (b.attempts ? b.best_marks ?? 0 : 9));
+    else if (f.sort === 'tries') list = [...list].sort((a, b) => (b.attempts || 0) - (a.attempts || 0));
+    else if (f.sort === 'due') list = [...list].sort((a, b) => (a.due ? new Date(a.due) : Infinity) - (b.due ? new Date(b.due) : Infinity));
+    const filtered = JSON.stringify(f) !== JSON.stringify(FILTERS0);
+    const sel = 'p-2 rounded-xl text-xs font-bold bg-slate-900 border border-white/10 text-white';
+    const star = r => <button onClick={e => { e.stopPropagation(); patch(r, { saved: !r.saved }); }} title={r.saved ? 'Favourite' : 'Add to favourites'} className="text-lg leading-none">{r.saved ? '⭐' : '☆'}</button>;
+    const actions = r => (
+        <span className="whitespace-nowrap" onClick={e => e.stopPropagation()}>
+            <button onClick={() => onPractise([r.id])} title="Practise only this one" className="text-white hover:text-teal-300 px-1.5 text-base">▶</button>
+            <button onClick={() => setEditing(r)} title="Edit (delete is inside)" className="opacity-70 hover:opacity-100 px-1.5">✏️</button>
+        </span>
+    );
+    const keyLine = d => <div className="text-xs text-slate-400 mt-0.5"><span className="px-1.5 py-0.5 rounded-md bg-teal-600 text-white font-black mr-1">{d.key}</span>{d.before} <span className="tracking-widest text-slate-500">______</span> {d.after}</div>;
+    const statusCell = r => { const st = c1Status(r); return <><div className={`text-xs font-bold whitespace-nowrap ${STATUS[st][1]}`}>{STATUS[st][0]}</div>{st !== 'new' && st !== 'due' && r.due && <div className="text-[11px] text-slate-500">back {whenText(r.due)}</div>}</>; };
+    const mk = (r, k) => r.attempts ? <b className={marksCls(r[k])}>{r[k] ?? 0}/2</b> : <span className="text-slate-600">—</span>;
+    const detail = r => { const d = r.data || {}; return (
+        <div className="p-3 rounded-xl bg-slate-950/60 text-sm space-y-1">
+            <div><span className="text-[11px] uppercase font-black text-slate-500 mr-2">Answer</span>{showAns
+                ? <>{d.before} <b className="text-green-300">{d.answer}</b> {d.after}{(d.alternatives || []).length > 0 && <div className="text-xs text-slate-400 mt-1">Also accepted: {d.alternatives.join(' · ')}</div>}{d.explanation && <div className="text-xs text-slate-400 mt-1">💡 {d.explanation}</div>}</>
+                : <button onClick={e => { e.stopPropagation(); setShowAns(true); }} className="px-3 py-1 rounded-full bg-slate-800 text-slate-200 text-xs font-bold">👁 Show answer</button>}</div>
+            <div className="text-xs text-slate-400"><span className="text-[11px] uppercase font-black text-slate-500 mr-2">Your attempts</span>{r.attempts ? `${r.attempts} · last ${r.last_marks}/2 · best ${r.best_marks}/2${r.last_practised ? ` · last practised ${new Date(r.last_practised).toLocaleDateString()}` : ''}` : 'not done yet'}</div>
+        </div>); };
+    const toggle = id => { setOpen(open === id ? null : id); setShowAns(false); };
+
     return (
         <div className="glass-card rounded-2xl h-full overflow-y-auto custom-scroll shadow-2xl p-4 sm:p-6">
             <div className="flex flex-wrap gap-2 mb-4">
@@ -174,53 +202,55 @@ export default function C1Bank({ supabase, state, onPractise }) {
             </div>
 
             {!partInfo.ready ? (
-                <p className="text-slate-300 text-sm">Part {part} ({partInfo.name}) is coming: send me examples and I'll add its exercise. Its questions can already be stored in this bank.</p>
+                <p className="text-slate-300 text-sm">Part {part} ({partInfo.name}) is coming: send me examples and I'll add its exercise. Its questions can already be stored here.</p>
             ) : (
                 <>
-                    <div className="flex flex-wrap items-center gap-2 mb-3">
-                        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search a sentence…" className="p-2 rounded-xl text-sm flex-1 min-w-[160px]" />
-                        <select value={source} onChange={e => setSource(e.target.value)} className="p-2 rounded-xl text-xs font-bold uppercase">
-                            <option value="all">All sources</option><option value="doc">📘 From documents</option><option value="ai">✨ Written by AI</option>
-                        </select>
-                        <button onClick={() => setOnlySaved(v => !v)} className={`p-2 px-3 rounded-xl text-xs font-bold ${onlySaved ? 'bg-yellow-500 text-slate-900' : 'bg-slate-800 text-slate-300'}`}>⭐ Saved only</button>
-                        <label className="p-2 px-3 rounded-xl text-xs font-bold bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer" title="Import questions from a JSON file (for example the one prepared from your document)">
-                            📥 Import questions<input type="file" accept=".json" onChange={importFile} className="hidden" />
-                        </label>
-                        <button onClick={() => onPractise(part)} className="p-2 px-4 rounded-xl text-xs font-black uppercase bg-amber-600 hover:bg-amber-500 text-white">▶ Practise</button>
+                    <div className="flex flex-wrap items-center gap-2 mb-2">
+                        <button onClick={() => setF(FILTERS0)} title="Clear filters" className={`p-2.5 rounded-xl ${filtered ? 'bg-teal-700 text-white' : 'bg-slate-800 text-slate-400'} hover:text-white`}><i className="fas fa-broom text-sm"></i></button>
+                        <input value={f.search} onChange={e => set('search', e.target.value)} placeholder="Search a sentence or key word…" className="p-2 rounded-xl text-sm flex-1 min-w-[160px]" />
+                        <button onClick={() => set('fav', !f.fav)} title="Favourites only" className={`p-2 px-3 rounded-xl text-base ${f.fav ? 'bg-yellow-500/20 border border-yellow-400/60' : 'bg-slate-800 border border-white/10'}`}>{f.fav ? '⭐' : '☆'}</button>
+                        <select value={f.src} onChange={e => set('src', e.target.value)} className={sel}><option value="">All sources</option>{Object.entries(SOURCES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
+                        <select value={f.status} onChange={e => set('status', e.target.value)} className={sel}><option value="">All statuses</option>{Object.entries(STATUS).map(([k, v]) => <option key={k} value={k}>{v[0]}</option>)}</select>
+                        <select value={f.tag} onChange={e => set('tag', e.target.value)} className={sel}><option value="">All structures</option>{tags.map(t => <option key={t} value={t}>{t}</option>)}</select>
+                        <select value={f.sort} onChange={e => set('sort', e.target.value)} className={sel}><option value="ref">Sort: test order</option><option value="due">Sort: next review</option><option value="worst">Sort: lowest best score</option><option value="tries">Sort: most attempts</option></select>
+                        <button onClick={() => onPractise(list.map(r => r.id))} disabled={!list.length} className="p-2 px-4 rounded-xl text-xs font-black uppercase bg-orange-600 hover:bg-orange-500 text-white disabled:opacity-40">▶ Practise {list.length}</button>
                     </div>
-                    {msg && <p className="text-sm mb-3 text-slate-200">{msg}</p>}
-                    <p className="text-xs text-slate-400 mb-2">{count.toLocaleString()} question{count === 1 ? '' : 's'}{loading ? ' · loading…' : ''}</p>
-                    <div className="divide-y divide-white/5 rounded-xl border border-white/10">
-                        {rows.map(r => {
-                            const d = r.data || {};
-                            const isOpen = open === r.id;
-                            return (
-                                <div key={r.id} className="p-3 text-sm">
-                                    <div className="flex items-start gap-2">
-                                        <button onClick={() => setOpen(isOpen ? null : r.id)} className="flex-1 text-left">
-                                            <div className="text-white">{d.first}</div>
-                                            <div className="text-xs text-slate-400 mt-0.5"><b className="text-slate-200">{d.key}</b> · {r.source === 'doc' ? `📘 ${r.ref || ''}` : '✨ AI'}{r.attempts ? ` · done ${r.attempts}× · last ${r.last_marks}/2 · back ${whenText(r.due)}` : ' · not done yet'}</div>
-                                        </button>
-                                        <button onClick={() => patch(r, { saved: !r.saved })} title={r.saved ? 'Saved' : 'Save'} className="text-lg">{r.saved ? '⭐' : '☆'}</button>
-                                        <button onClick={() => setEditing(r)} title="Edit (delete is inside)" className="text-sm opacity-70 hover:opacity-100">✏️</button>
-                                    </div>
-                                    {isOpen && (
-                                        <div className="mt-2 p-3 rounded-xl bg-slate-900/70 space-y-1">
-                                            <div className="text-slate-300">{d.before} <b className="text-teal-300">{d.answer}</b> {d.after}</div>
-                                            {d.key_answer && d.key_answer !== d.answer && <div className="text-xs text-slate-400">Answer key: {d.key_answer}</div>}
-                                            {(d.alternatives || []).length > 0 && <div className="text-xs text-slate-400">Also accepted: {d.alternatives.join(' · ')}</div>}
-                                            {d.explanation && <div className="text-xs text-slate-400">💡 {d.explanation}</div>}
-                                        </div>
-                                    )}
-                                </div>
-                            );
-                        })}
-                        {!rows.length && !loading && <div className="p-6 text-center text-slate-400 text-sm">No questions yet. Use 📥 Import questions, or ✨ New in the Key Word exercise.</div>}
-                    </div>
+                    {msg && <p className="text-sm mb-2 text-slate-200">{msg}</p>}
+                    <p className="text-xs text-slate-400 mb-2">{all === null ? 'Loading…' : `${list.length.toLocaleString()} of ${rows.length.toLocaleString()} questions · ▶ Practise uses the filters`}</p>
+
+                    {/* desktop: table */}
+                    <table className="hidden md:table w-full text-sm">
+                        <thead><tr className="text-[10px] uppercase tracking-widest text-slate-500 text-left border-b border-white/10">
+                            <th className="p-2 w-8">⭐</th><th className="p-2">Question</th><th className="p-2">Structure</th><th className="p-2">Source</th><th className="p-2">Tries</th><th className="p-2">Last</th><th className="p-2">Best</th><th className="p-2">Status</th><th className="p-2"></th>
+                        </tr></thead>
+                        <tbody>{list.map(r => { const d = r.data || {}; return (
+                            <React.Fragment key={r.id}>
+                                <tr onClick={() => toggle(r.id)} className="border-b border-white/5 hover:bg-slate-900/60 cursor-pointer align-top">
+                                    <td className="p-2">{star(r)}</td>
+                                    <td className="p-2"><div className="text-white">{d.first}</div>{keyLine(d)}</td>
+                                    <td className="p-2">{(r.tags || []).map(t => <span key={t} className="inline-block whitespace-nowrap px-2 py-0.5 mr-1 mb-1 rounded-full bg-slate-800 text-slate-300 text-[11px] font-bold">{t}</span>)}</td>
+                                    <td className="p-2 whitespace-nowrap text-slate-300">{SOURCES[srcOf(r)].split(' ')[0]} {r.ref || ''}</td>
+                                    <td className="p-2 text-slate-300">{r.attempts || <span className="text-slate-600">0</span>}</td>
+                                    <td className="p-2">{mk(r, 'last_marks')}</td><td className="p-2">{mk(r, 'best_marks')}</td>
+                                    <td className="p-2">{statusCell(r)}</td>
+                                    <td className="p-2">{actions(r)}</td>
+                                </tr>
+                                {open === r.id && <tr><td colSpan={9} className="p-2">{detail(r)}</td></tr>}
+                            </React.Fragment>); })}</tbody>
+                    </table>
+                    {/* mobile: cards */}
+                    <div className="md:hidden space-y-2">{list.map(r => { const d = r.data || {}; return (
+                        <div key={r.id} onClick={() => toggle(r.id)} className="p-3 rounded-xl bg-slate-900/60 border border-white/10">
+                            <div className="flex items-center justify-between gap-2"><span className="flex items-center gap-2">{star(r)}<span className="text-xs text-slate-400">{SOURCES[srcOf(r)].split(' ')[0]} {r.ref || ''}</span></span>{statusCell(r)}</div>
+                            <div className="text-white text-sm mt-1.5">{d.first}</div>{keyLine(d)}
+                            <div className="flex items-center justify-between mt-1.5"><span className="text-[11px] text-slate-400">{(r.tags || []).join(' · ')}{r.attempts ? ` · last ${r.last_marks}/2 · best ${r.best_marks}/2` : ''}</span>{actions(r)}</div>
+                            {open === r.id && <div className="mt-2">{detail(r)}</div>}
+                        </div>); })}</div>
+                    {all !== null && !list.length && <div className="p-6 text-center text-slate-400 text-sm">{rows.length ? 'No questions match these filters.' : 'No questions yet. Use ✨ New in the Key Word exercise.'}</div>}
+
                     {editing && <C1ItemEditor supabase={supabase} row={editing} onClose={() => setEditing(null)}
-                        onSaved={r => { setRows(prev => prev.map(x => x.id === r.id ? r : x)); setEditing(null); }}
-                        onDeleted={id => { setRows(prev => prev.filter(x => x.id !== id)); setCount(c => c - 1); setEditing(null); }} />}
-                    {rows.length < count && <button onClick={() => load(page + 1)} className="mt-3 w-full py-2 rounded-xl bg-slate-800 text-slate-300 text-sm font-bold">Load more</button>}
+                        onSaved={r => { setAll(prev => prev.map(x => x.id === r.id ? r : x)); setEditing(null); }}
+                        onDeleted={id => { setAll(prev => prev.filter(x => x.id !== id)); setEditing(null); }} />}
                 </>
             )}
         </div>

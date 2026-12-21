@@ -49,7 +49,26 @@ function editDistance(a, b) {
     return d[a.length][b.length];
 }
 
-export function extractPrompt({ text, context, exercise, target }) {
+// 🆕 V17.20: priority 3 = critical, 2 = important, 1 = minor (set by the AI, the learner can change it)
+export const PRIORITY_SQL = `ALTER TABLE mistakes ADD COLUMN IF NOT EXISTS priority smallint;`;
+export const PRIORITIES = { 3: ['🔴', 'Critical'], 2: ['🟠', 'Important'], 1: ['⚪', 'Minor'] };
+export function defaultPriority(it) {
+    if (it.kind === 'natural' || it.category === 'spelling') return 1;
+    return ['grammar', 'word choice', 'word form'].includes(it.category) ? 3 : 2;
+}
+
+/** The learner's sentence (or turn) that holds the mistake: one line of the text, or the text itself. */
+export function sentenceOf(text, wrong, aiSentence) {
+    const t = String(text || '');
+    const ok = s => s && t.toLowerCase().includes(String(s).toLowerCase().trim());
+    const pieces = t.split(/\n+|(?<=[.!?])\s+/).map(x => x.trim()).filter(Boolean);
+    const w = String(wrong || '').toLowerCase();
+    const hit = pieces.find(x => x.toLowerCase().includes(w));
+    if (aiSentence && ok(aiSentence) && String(aiSentence).toLowerCase().includes(w) && String(aiSentence).length <= 300) return String(aiSentence).trim();
+    return hit || t;
+}
+
+export function extractPrompt({ text, context, exercise, target, voice }) {
     return `You are an experienced C1 English teacher reviewing what a Spanish-speaking learner wrote or said.
 ${context ? `CONTEXT (what they were answering or translating): "${context}"\n` : ''}${target ? `Target expression they were practising: "${target}"\n` : ''}LEARNER'S ENGLISH: "${text}"
 
@@ -64,12 +83,15 @@ STRICT RULES:
 - "pattern" must be a GENERAL rule that applies to other sentences too, not about this sentence: "3rd person singular -s", "comparative of short adjectives: slower, not less fast", "depend on", "regret + -ing", "take a photo".
 - Classify honestly: "less fast" is not a grammar error, it is "natural" (unnatural comparative).
 
-Ignore completely: capital letters, final punctuation, missing accents, British/American variants, and anything in the CONTEXT.
+Ignore completely: capital letters, final punctuation, missing accents, British/American variants, and anything in the CONTEXT.${voice ? `
+This text is a SPEECH TRANSCRIPTION: never list spelling, punctuation or wrongly transcribed words (e.g. "tide to" for "tied to") — the learner spoke, they didn't write. Only grammar, vocabulary, collocations and structures count.` : ''}
+Each line of the text is a separate turn: "sentence" must be the learner's sentence that contains the problem, copied EXACTLY (max 40 words).
+"priority": 3 = critical (a basic error a C1 examiner penalises heavily or that changes/blocks the meaning: tense, agreement, word order, wrong word, false friend), 2 = important (prepositions, collocations, structures, word form), 1 = minor (spelling slips and "natural" items).
 For each problem, say if it is SYSTEMATIC (shows a rule or usage the learner doesn't master) or a SLIP (an obvious typing mistake, a missing or repeated letter/word that the learner clearly knows).
 Give a short reusable "pattern" that names the rule, e.g. "depend on", "regret + -ing", "take a photo", "Little + did + base form", "explain something to someone".
 
 Reply ONLY with JSON:
-{"items": [{"kind": "error|natural", "category": "${CATEGORIES.join('|')}", "wrong": "exact words from the learner", "correct": "the corrected words", "pattern": "short rule", "explanation": "max 20 words, for the learner", "systematic": true|false, "clear": true|false}]}
+{"items": [{"kind": "error|natural", "category": "${CATEGORIES.join('|')}", "wrong": "exact words from the learner", "correct": "the corrected words", "pattern": "short rule", "explanation": "max 20 words, for the learner", "sentence": "the learner's sentence that contains it", "priority": 1|2|3, "systematic": true|false, "clear": true|false}]}
 "clear" = false if you are not sure it is really a problem. Use an empty list if there is nothing worth learning.`;
 }
 
@@ -77,7 +99,7 @@ Reply ONLY with JSON:
  * Code filter on the AI list. Returns { candidates, slips }.
  * candidates get `checked` = saved by default (clear systematic errors only; 💡 are always the learner's call).
  */
-export function filterItems(raw, text, target = '') {
+export function filterItems(raw, text, target = '', voice = false) {
     const list = Array.isArray(raw && raw.items) ? raw.items : [];
     const t = ' ' + norm(text) + ' ';
     const candidates = [], slips = [];
@@ -96,9 +118,13 @@ export function filterItems(raw, text, target = '') {
         // V17.10: the meaning of the target expression is judged by the exercise, not here (form slips still count)
         const nt = norm(target);
         if (nt && nt.split(' ').every(x => nw.includes(x)) && !['grammar', 'spelling', 'word form'].includes(it.category)) continue;
+        const category = CATEGORIES.includes(it.category) ? it.category : (kind === 'natural' ? 'word choice' : 'grammar');
+        if (voice && category === 'spelling') continue;          // V17.20: speech transcription errors aren't the learner's
+        const pr = Number(it.priority);
         const item = {
-            kind, category: CATEGORIES.includes(it.category) ? it.category : (kind === 'natural' ? 'word choice' : 'grammar'),
-            wrong, correct, pattern, explanation: String(it.explanation || '').trim(), clear: it.clear !== false
+            kind, category, wrong, correct, pattern, explanation: String(it.explanation || '').trim(), clear: it.clear !== false,
+            sentence: sentenceOf(text, wrong, it.sentence),
+            priority: [1, 2, 3].includes(pr) ? (kind === 'natural' ? 1 : pr) : defaultPriority({ kind, category })
         };
         // a one-word spelling difference of 1–2 letters is a typo, not something to study (unless it repeats — see save)
         const oneWord = !/\s/.test(nw) && !/\s/.test(nc);
@@ -110,7 +136,7 @@ export function filterItems(raw, text, target = '') {
 }
 
 /** Save the chosen items: a pattern already in the list counts once more instead of making a new row. */
-export async function saveMistakes(supabase, items, { sentence, exercise, context, withContext }) {
+export async function saveMistakes(supabase, items, { sentence, exercise, context, withContext, withPriority }) {
     let added = 0, repeated = 0;
     const undo = []; // V17.11: what to reverse if the learner presses Undo
     const ctx = withContext && context ? { context: String(context).slice(0, 1000) } : {};
@@ -121,12 +147,12 @@ export async function saveMistakes(supabase, items, { sentence, exercise, contex
             const r = existing[0];
             // happening again: comes back for review now, and is no longer "mastered"
             undo.push({ id: r.id, prev: { count: r.count || 1, mastered_at: r.mastered_at } });
-            await supabase.from('mistakes').update({ count: (r.count || 1) + 1, last_seen: new Date().toISOString(), wrong: it.wrong, correct: it.correct, sentence, exercise, ...ctx, due: new Date().toISOString(), mastered_at: null, stability: null }).eq('id', r.id); // V17.08: made again → starts over
+            await supabase.from('mistakes').update({ count: (r.count || 1) + 1, last_seen: new Date().toISOString(), wrong: it.wrong, correct: it.correct, sentence: it.sentence || sentence, exercise, ...(withPriority && it.priority ? { priority: it.priority } : {}), ...ctx, due: new Date().toISOString(), mastered_at: null, stability: null }).eq('id', r.id); // V17.08: made again → starts over
             repeated++;
         } else {
             const { data: ins, error } = await supabase.from('mistakes').insert({
                 kind: it.kind, category: it.category, pattern: it.pattern, pattern_key: pk, wrong: it.wrong, correct: it.correct,
-                explanation: it.explanation, sentence, exercise, ...ctx, due: new Date().toISOString() // V17.10: no word_id (the word ids are UUIDs; the first table had a number column)
+                explanation: it.explanation, sentence: it.sentence || sentence, exercise, ...ctx, ...(withPriority && it.priority ? { priority: it.priority } : {}), due: new Date().toISOString() // V17.10: no word_id (the word ids are UUIDs; the first table had a number column)
             }).select('id').single();
             if (error) throw error;
             if (ins) undo.push({ id: ins.id, added: true });

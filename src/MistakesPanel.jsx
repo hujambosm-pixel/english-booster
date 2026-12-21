@@ -2,7 +2,7 @@
 import React, { useState, useEffect } from 'react';
 import { extractPrompt, filterItems, saveMistakes, knownCounts, patternKey, undoSave } from './mistakes.js';
 
-export default function MistakesPanel({ supabase, aiAsk, text, context, exercise, target, wordId, state, autoSave, withContext }) {
+export default function MistakesPanel({ supabase, aiAsk, text, context, exercise, target, wordId, state, autoSave, withContext, withPriority, voice }) {
     const [phase, setPhase] = useState('loading'); // loading | ready | saved | none | error
     const [items, setItems] = useState([]);
     const [slips, setSlips] = useState([]);
@@ -17,8 +17,8 @@ export default function MistakesPanel({ supabase, aiAsk, text, context, exercise
         let alive = true;
         (async () => {
             try {
-                const raw = await aiAsk(extractPrompt({ text, context, exercise, target }));
-                const { candidates, slips: sl } = filterItems(raw, text, target);
+                const raw = await aiAsk(extractPrompt({ text, context, exercise, target, voice }));
+                const { candidates, slips: sl } = filterItems(raw, text, target, voice);
                 if (!alive) return;
                 const kn = await knownCounts(supabase, [...candidates, ...sl]);
                 if (!alive) return;
@@ -27,7 +27,7 @@ export default function MistakesPanel({ supabase, aiAsk, text, context, exercise
                 if (autoSave) {
                     const auto = list.filter(i => i.checked && i.kind === 'error');
                     if (auto.length) {
-                        const r = await saveMistakes(supabase, auto, { sentence: text, exercise, context, withContext });
+                        const r = await saveMistakes(supabase, auto, { sentence: text, exercise, context, withContext, withPriority });
                         setAutoUndo(r.undo);
                         setSavedMsg(`🩹 Saved automatically: ${auto.map(a => a.pattern).join(' · ')}${r.repeated ? ` (${r.repeated} repeated)` : ''}`);
                         list = list.map(i => auto.includes(i) ? { ...i, saved: true } : i);
@@ -48,7 +48,7 @@ export default function MistakesPanel({ supabase, aiAsk, text, context, exercise
     const pending = [...items, ...slips].filter(i => i.checked && !i.saved);
     async function save() {
         try {
-            const r = await saveMistakes(supabase, pending, { sentence: text, exercise, context, withContext });
+            const r = await saveMistakes(supabase, pending, { sentence: text, exercise, context, withContext, withPriority });
             setItems(prev => prev.map(i => i.checked ? { ...i, saved: true } : i));
             setSlips(prev => prev.map(i => i.checked ? { ...i, saved: true } : i));
             setSavedMsg(`✅ Saved: ${r.added} new${r.repeated ? `, ${r.repeated} already in your list (counted again)` : ''}.`);

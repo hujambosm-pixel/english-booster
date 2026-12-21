@@ -15,7 +15,7 @@ const MODES = [
 const shuffle = a => { const b = [...a]; for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; } return b; };
 const endOfToday = () => { const d = new Date(); d.setHours(23, 59, 59, 999); return d.toISOString(); };
 
-export default function KeyWord({ supabase, aiAsk, onClose }) {
+export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) {
     const [mode, setMode] = useState(null);
     const [counts, setCounts] = useState(null);
     const [rows, setRows] = useState([]);          // c1_items rows for this session
@@ -36,7 +36,21 @@ export default function KeyWord({ supabase, aiAsk, onClose }) {
     const aliveRef = useRef(true);
     const inputRef = useRef(null);
 
-    useEffect(() => { aliveRef.current = true; loadCounts(); return () => { aliveRef.current = false; }; }, []);
+    useEffect(() => { aliveRef.current = true; loadCounts(); if (presetIds && presetIds.length) startList(presetIds); return () => { aliveRef.current = false; }; }, []);
+    // 🆕 V17.20: ▶ Practise from the C1 Exam list = exactly the questions you filtered (or the one you picked)
+    async function startList(ids) {
+        setMode('list'); setErr(''); setIdx(0); setScores([]); setFinished(false); setResult(null); setAnswer(''); setNoMore(false);
+        const list = [];
+        for (let i = 0; i < ids.length; i += 100) {
+            const { data, error } = await base().in('id', ids.slice(i, i + 100));
+            if (error) { setErr(error.message); return; }
+            list.push(...(data || []));
+        }
+        const order = new Map(ids.map((id, k) => [id, k]));
+        list.sort((a, b) => order.get(a.id) - order.get(b.id));
+        if (!list.length) setErr('No questions to practise with these filters.');
+        setRows(list); setTotal(list.length);
+    }
     useEffect(() => { if (mode === 'new') fillNew(); }, [mode, idx, rows.length]);
     useEffect(() => { if (rows[idx] && !result) setTimeout(() => inputRef.current && inputRef.current.focus(), 50); }, [idx, rows.length, result]);
 
@@ -207,7 +221,7 @@ export default function KeyWord({ supabase, aiAsk, onClose }) {
                     ))}
                 </div>
                 <div className="grid grid-cols-2 gap-2">
-                    <button onClick={() => { setMode(null); setFinished(false); }} className="py-4 rounded-2xl bg-slate-700 hover:bg-slate-600 text-white font-black">Another session</button>
+                    <button onClick={() => { if (mode === 'list') { onClose(); return; } setMode(null); setFinished(false); }} className="py-4 rounded-2xl bg-slate-700 hover:bg-slate-600 text-white font-black">{mode === 'list' ? 'Back to the list' : 'Another session'}</button>
                     <button onClick={onClose} className="py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase">Close</button>
                 </div>
             </div>
