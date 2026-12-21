@@ -146,7 +146,7 @@ const marksCls = v => v === 2 ? 'text-green-300' : v === 1 ? 'text-yellow-300' :
 const FILTERS0 = { search: '', fav: false, src: '', status: '', tag: '', sort: 'ref' };
 
 // 🆕 V17.20: 🎓 C1 Exam — the list as a table (filters, counter, 🧹, ⭐, ▶ practise the filtered questions)
-export default function C1Bank({ supabase, state, onPractise, onCount, onPart, onTag, aiAsk, addRequest }) {
+export default function C1Bank({ supabase, state, onPractise, onCount, onPart, onTag, aiAsk, addRequest, reload }) {
     const [part, setPart] = useState(4);
     const [all, setAll] = useState(null);
     const [f, setF] = useState(FILTERS0);
@@ -156,12 +156,13 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, o
     const [editing, setEditing] = useState(null);
     const set = (k, v) => setF(prev => ({ ...prev, [k]: v }));
 
-    useEffect(() => { if (state === 'ready') load(); }, [state, part]);
+    useEffect(() => { if (state === 'ready') load(); }, [state, part, reload]); // reload: after practising, keep the filters
     useEffect(() => { onPart && onPart(part); }, [part]);
     useEffect(() => { onTag && onTag(f.tag); }, [f.tag]);
     useEffect(() => { if (all && onCount) onCount(all.length); }, [all]);
     // "+ → ✍️ Write it myself" from the header opens an empty editor for the active part
-    useEffect(() => { if (addRequest) setEditing({ part, data: {}, tags: [] }); }, [addRequest]);
+    const addSeen = React.useRef(addRequest); // only a NEW click opens the form (not a remount)
+    useEffect(() => { if (addRequest && addRequest !== addSeen.current) { addSeen.current = addRequest; setEditing({ part, data: {}, tags: [] }); } }, [addRequest]);
     async function load() {
         setAll(null);
         const out = [];

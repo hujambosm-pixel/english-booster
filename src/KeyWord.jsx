@@ -191,8 +191,8 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
     const header = (
         <div className="flex items-start justify-between gap-3 mb-3">
             <div>
-                <h2 className="text-2xl sm:text-3xl font-black main-gradient">🔑 Key Word</h2>
-                <p className="text-sm text-slate-300 mt-1">C1 Advanced · Reading and Use of English Part 4 · Key Word Transformation
+                <h2 className="text-2xl sm:text-3xl font-black main-gradient">🔑 Key Word Transformation</h2>
+                <p className="text-sm text-slate-300 mt-1">C1 Advanced · Reading and Use of English Part 4
                     <button type="button" onClick={() => setShowRubric(v => !v)} title="Exam instructions" className="ml-2 text-slate-400 hover:text-white">ⓘ</button></p>
                 {showRubric && <p className="text-xs text-slate-300 mt-2 p-3 rounded-xl bg-slate-900 border border-white/10 leading-snug">{RUBRIC}</p>}
             </div>
@@ -200,6 +200,14 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
         </div>
     );
 
+    // 🆕 V17.25: no end screen with buttons — a short animated score, then it closes by itself (tap to skip)
+    const leave = () => { if (mode === 'list' || presetNew) { onClose(); return; } setMode(null); setFinished(false); };
+    useEffect(() => {
+        if (!finished) return;
+        if (scores.length <= 1) { leave(); return; }
+        const t = setTimeout(leave, 3800);
+        return () => clearTimeout(t);
+    }, [finished]);
     if (!mode) return (
         <div className="w-full max-w-2xl mx-auto">
             {header}
@@ -222,21 +230,23 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
     );
 
     if (finished) {
-        const got = scores.reduce((s, x) => s + x.marks, 0);
+        const got = scores.reduce((s, x) => s + x.marks, 0), max = Math.max(1, scores.length * 2), pct = Math.round(got / max * 100), pass = got / max >= PASS;
+        if (scores.length <= 1) return null;
         return (
-            <div className="w-full max-w-2xl mx-auto space-y-4 text-center">
-                <div className="text-6xl">🔑</div>
-                <h2 className="text-2xl font-black text-white">Part 4 · {got} / {scores.length * 2}</h2>
-                <p className={`text-sm font-bold ${got / Math.max(1, scores.length * 2) >= PASS ? 'text-green-300' : 'text-orange-300'}`}>{got / Math.max(1, scores.length * 2) >= PASS ? '✅ Exam pass level (about 65 % or more)' : 'Below exam pass level (about 65 %) — they come back for review'}</p>
-                {mode === 'new' && scores.length < NEW_N && <p className="text-xs text-slate-400">Only {scores.length} new question{scores.length === 1 ? '' : 's'} passed the checks this time.</p>}
-                <div className="text-left rounded-2xl bg-slate-800/60 border border-white/10 divide-y divide-white/5">
-                    {scores.map(s => (
-                        <div key={s.n} className="px-4 py-2 text-sm flex gap-3"><span className="font-black text-slate-300 w-6">{s.n}</span><span className="flex-1 text-white truncate">{s.d.first}</span><span className={s.marks === 2 ? 'text-green-300' : s.marks === 1 ? 'text-yellow-300' : 'text-red-300'}>{s.marks}/2</span></div>
-                    ))}
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                    <button onClick={() => { if (mode === 'list') { onClose(); return; } setMode(null); setFinished(false); }} className="py-4 rounded-2xl bg-slate-700 hover:bg-slate-600 text-white font-black">{mode === 'list' ? 'Back to the list' : 'Another session'}</button>
-                    <button onClick={onClose} className="py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase">Close</button>
+            <div onClick={leave} className="w-full max-w-md mx-auto text-center cursor-pointer select-none py-10">
+                <style>{`@keyframes kwIn{0%{opacity:0;transform:translateY(14px) scale(.9)}100%{opacity:1;transform:none}}
+                    @keyframes kwBar{from{width:0}to{width:${pct}%}}
+                    @keyframes kwOut{0%,80%{opacity:1}100%{opacity:0}}`}</style>
+                <div style={{ animation: 'kwOut 3.8s ease forwards' }}>
+                    <div className="text-6xl" style={{ animation: 'kwIn .5s ease both' }}>{pass ? '🏆' : '🔑'}</div>
+                    <h2 className="text-3xl font-black text-white mt-3" style={{ animation: 'kwIn .5s .25s ease both' }}>{got} / {max} · {pct} %</h2>
+                    <div className="h-3 mt-4 rounded-full bg-slate-800 overflow-hidden relative" style={{ animation: 'kwIn .4s .5s ease both' }}>
+                        <div className={`h-full rounded-full ${pass ? 'bg-green-400' : 'bg-orange-400'}`} style={{ animation: 'kwBar 1.2s .7s ease-out both' }}></div>
+                        <div className="absolute top-0 bottom-0 w-0.5 bg-white/70" style={{ left: `${Math.round(PASS * 100)}%` }} title="Exam pass level"></div>
+                    </div>
+                    <p className={`text-sm font-bold mt-3 ${pass ? 'text-green-300' : 'text-orange-300'}`} style={{ animation: 'kwIn .5s 1.6s ease both' }}>{pass ? '✅ Exam pass level (65 % or more)' : 'Below the exam pass level (65 %) — the missed ones come back for review'}</p>
+                    {mode === 'new' && scores.length < NEW_N && <p className="text-xs text-slate-400 mt-2" style={{ animation: 'kwIn .5s 1.9s ease both' }}>Only {scores.length} new question{scores.length === 1 ? '' : 's'} passed the checks this time.</p>}
+                    <p className="text-[11px] text-slate-500 mt-6">Tap to close</p>
                 </div>
             </div>
         );
