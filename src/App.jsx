@@ -3,7 +3,7 @@ import { GeminiLiveSession, GEMINI_LIVE_MODEL } from './geminiLive.js' // 🆕 V
 import MySentence from './MySentence.jsx' // 🆕 V17.02
 import KeyWord from './KeyWord.jsx' // 🆕 V17.04
 import C1Bank, { itemsFromFile, importC1Rows } from './C1Bank.jsx' // 🆕 V17.05
-import { C1_PARTS, C1_SQL } from './keyWord.js'
+import { C1_PARTS, C1_SQL, TAGS as KW_TAGS } from './keyWord.js'
 import MistakesPanel from './MistakesPanel.jsx' // 🆕 V17.07
 import MistakesView from './MistakesView.jsx'
 import FixIt from './FixIt.jsx' // 🆕 V17.08
@@ -2616,6 +2616,21 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const [showFixIt, setShowFixIt] = useState(false); // 🆕 V17.08
             const [keyWordIds, setKeyWordIds] = useState(null);
             const [c1Reload, setC1Reload] = useState(0);
+            // 🆕 V17.24: the header's counter and + follow the view
+            const [c1Count, setC1Count] = useState(null);
+            const [mistakesCount, setMistakesCount] = useState(null);
+            const [c1Part, setC1Part] = useState(4);
+            const [c1AddMenu, setC1AddMenu] = useState(false);
+            const [c1AddRequest, setC1AddRequest] = useState(0);
+            const [c1AiDialog, setC1AiDialog] = useState(null); // { count, focus }
+            const [keyWordNew, setKeyWordNew] = useState(null);
+            const [c1Tag, setC1Tag] = useState('');
+            useEffect(() => {
+                if (!c1AddMenu) return;
+                const close = e => { if (!e.target.closest || !e.target.closest('.eb-c1-add')) setC1AddMenu(false); };
+                setTimeout(() => document.addEventListener('click', close), 0);
+                return () => document.removeEventListener('click', close);
+            }, [c1AddMenu]);
             const [mistakesReload, setMistakesReload] = useState(0); // 🆕 V17.20: ▶ from the C1 Exam list
             const [fixIds, setFixIds] = useState(null);         // 🆕 V17.20: ▶ one mistake from My mistakes
             const [fixInSession, setFixInSession] = useState(false); // 🆕 V17.11
@@ -6114,7 +6129,7 @@ Return ONLY the JSON object.`;
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
                     if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.23', tables };
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.24', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
@@ -8171,21 +8186,35 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.23</span>
+                                        English Booster <span className="version-text">v17.24</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
-                                        <span className="text-base lg:text-lg font-black text-indigo-400 tracking-wider">{totalCount}</span>
+                                        <span title={mainView === 'c1' ? 'Questions in this part' : mainView === 'mistakes' ? 'Mistakes in your list' : 'Words in your list'}
+                                            className={`text-base lg:text-lg font-black tracking-wider ${mainView === 'c1' ? 'text-teal-300' : mainView === 'mistakes' ? 'text-orange-300' : 'text-indigo-400'}`}>
+                                            {mainView === 'c1' ? (c1Count ?? '…') : mainView === 'mistakes' ? (mistakesCount ?? '…') : totalCount}</span>
                                         
                                         <div className="border-l border-white/10 pl-2 lg:pl-3 ml-1 flex items-center gap-1.5 lg:gap-2">
                                             {/* Add button */}
+                                            <span className="relative inline-flex eb-c1-add">
+                                            {mainView === 'c1' && c1AddMenu && (
+                                                <div className="absolute left-0 top-full mt-2 w-72 p-1.5 rounded-xl bg-slate-900 border border-teal-500/60 shadow-2xl text-left" style={{ zIndex: 120 }}>
+                                                    <div className="px-3 pt-1.5 pb-1 text-[11px] text-slate-400">Add to 🎓 C1 Exam · Part {c1Part}</div>
+                                                    <button onClick={() => { setC1AddMenu(false); setC1AddRequest(n => n + 1); }} className="block w-full text-left px-3 py-2 rounded-lg hover:bg-teal-900/50">
+                                                        <b className="block text-sm text-white">✍️ Write it myself</b><span className="text-xs text-slate-400">Type a question from a book or a past paper</span></button>
+                                                    <button onClick={() => { setC1AddMenu(false); setC1AiDialog({ count: 6, focus: KW_TAGS.includes(c1Tag) ? c1Tag : '' }); }} className="block w-full text-left px-3 py-2 rounded-lg hover:bg-teal-900/50">
+                                                        <b className="block text-sm text-white">✨ Create with AI</b><span className="text-xs text-slate-400">New questions modelled on yours, checked strictly, then practised</span></button>
+                                                </div>
+                                            )}
                                             <button 
-                                                onClick={() => {setEditingWord(null); setShowAddModal(true); setAddModalAIMode(false); setSpellCheckResult(null); setUsageInfo(null); setMagicFillModel(null); setMagicFillSnapshot(null); setModalUsageLevel(''); /* 🆕 V15.01 */ setDupCheck({ loading: false, morphLoading: false, exact: [], partial: [], morphForms: [], term: '' }); setTimeout(() => { const input = document.getElementById('modalVocabInput'); if (input && search.trim()) { input.value = search.trim(); searchDuplicates(search.trim()); } }, 50);}} 
-                                                className="p-2 lg:p-2 rounded-lg border border-indigo-500/30 bg-indigo-500/10 text-indigo-400 hover:bg-indigo-500/20 transition-colors"
-                                                title="Add New Word"
+                                                onClick={() => { if (mainView === 'c1') { setC1AddMenu(v => !v); return; } if (mainView === 'mistakes') return; setEditingWord(null); setShowAddModal(true); setAddModalAIMode(false); setSpellCheckResult(null); setUsageInfo(null); setMagicFillModel(null); setMagicFillSnapshot(null); setModalUsageLevel(''); /* 🆕 V15.01 */ setDupCheck({ loading: false, morphLoading: false, exact: [], partial: [], morphForms: [], term: '' }); setTimeout(() => { const input = document.getElementById('modalVocabInput'); if (input && search.trim()) { input.value = search.trim(); searchDuplicates(search.trim()); } }, 50);}} 
+                                                disabled={mainView === 'mistakes'}
+                                                className={`p-2 lg:p-2 rounded-lg border transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${mainView === 'c1' ? 'border-teal-400/50 bg-teal-500/15 text-teal-300 hover:bg-teal-500/25' : mainView === 'mistakes' ? 'border-white/10 bg-slate-800 text-slate-400' : 'border-indigo-500/30 bg-indigo-500/10 text-indigo-400 hover:bg-indigo-500/20'}`}
+                                                title={mainView === 'c1' ? 'Add C1 questions' : mainView === 'mistakes' ? 'Mistakes are added by the exercises' : 'Add New Word'}
                                             >
                                                 <i className="fas fa-plus text-xl lg:text-base"></i>
                                             </button>
+                                            </span>
                                             
                                             {/* Recycle Bin */}
                                             <button 
@@ -8356,9 +8385,9 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
 
                     <main className="w-full mx-auto px-3 sm:px-6 flex-1 overflow-hidden py-4 sm:py-6 flex flex-col gap-3">
                         {mainView === 'c1' ? (
-                            <div className="flex-1 min-h-0"><C1Bank key={c1Reload} supabase={supabase} state={c1State} onPractise={ids => { setKeyWordIds(ids && ids.length ? ids : null); setShowKeyWord(true); }} /></div>
+                            <div className="flex-1 min-h-0"><C1Bank key={c1Reload} supabase={supabase} aiAsk={aiAsk} state={c1State} onCount={setC1Count} onPart={setC1Part} onTag={setC1Tag} addRequest={c1AddRequest} onPractise={ids => { setKeyWordIds(ids && ids.length ? ids : null); setKeyWordNew(null); setShowKeyWord(true); }} /></div>
                         ) : mainView === 'mistakes' ? (
-                            <div className="flex-1 min-h-0"><MistakesView key={mistakesReload} supabase={supabase} state={mistakesState} contextReady={mistakesContextReady} priorityReady={mistakesPriorityReady} onPractise={ids => { setFixIds(ids && ids.length ? ids : null); setShowFixIt(true); }} /></div>
+                            <div className="flex-1 min-h-0"><MistakesView key={mistakesReload} onCount={setMistakesCount} supabase={supabase} state={mistakesState} contextReady={mistakesContextReady} priorityReady={mistakesPriorityReady} onPractise={ids => { setFixIds(ids && ids.length ? ids : null); setShowFixIt(true); }} /></div>
                         ) : (
                         <div className="flex-1 min-h-0">
 
@@ -12197,10 +12226,28 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             </div>
                         </div>
                     )}
-                    {showKeyWord && (
+                    {c1AiDialog && (
+                            <div className="fixed inset-0 bg-black/85 flex items-start sm:items-center justify-center p-3 overflow-y-auto" style={{ zIndex: 200 }} onClick={() => setC1AiDialog(null)}>
+                                <div className="glass-card rounded-3xl w-full max-w-xl p-5 sm:p-6 space-y-4" onClick={e => e.stopPropagation()}>
+                                    <h2 className="text-xl font-black main-gradient">✨ Create questions with AI</h2>
+                                    <p className="text-xs text-slate-300 leading-snug">Part {c1Part} · Key Word Transformation. The AI writes new questions modelled on yours. The app checks the Cambridge rules, two solvers answer each one without seeing the key, an editor and a second examiner look for any problem, and near-copies of your questions are rejected. Only the ones that pass every check are saved (✨) and you practise them straight away. After each one you can approve it (👍) or fix it.</p>
+                                    {c1Part !== 4 ? <p className="text-sm text-orange-300">Part {c1Part} isn't available yet.</p> : <>
+                                        <div><div className="text-[11px] uppercase font-black text-slate-400 tracking-widest mb-1.5">How many</div>
+                                            <div className="flex gap-2">{[3, 6, 10].map(n => <button key={n} onClick={() => setC1AiDialog(d => ({ ...d, count: n }))} className={`px-4 py-2 rounded-full text-sm font-black ${c1AiDialog.count === n ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{n}</button>)}</div></div>
+                                        <div><div className="text-[11px] uppercase font-black text-slate-400 tracking-widest mb-1.5">Focus on a structure</div>
+                                            <div className="flex flex-wrap gap-1.5">{['', ...KW_TAGS].map(t => <button key={t || 'mix'} onClick={() => setC1AiDialog(d => ({ ...d, focus: t }))} className={`px-3 py-1.5 rounded-full text-xs font-bold ${c1AiDialog.focus === t ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{t || '🎲 Mixed'}</button>)}</div></div>
+                                    </>}
+                                    <div className="grid grid-cols-2 gap-2">
+                                        <button onClick={() => setC1AiDialog(null)} className="py-3 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-black text-sm uppercase">Cancel</button>
+                                        <button disabled={c1Part !== 4} onClick={() => { setKeyWordNew({ ...c1AiDialog }); setKeyWordIds(null); setC1AiDialog(null); setShowKeyWord(true); }} className="py-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-black text-sm uppercase disabled:opacity-40">✨ Create and practise</button>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+                        {showKeyWord && (
                         <div className="fixed inset-0 bg-black/95 z-[100] flex items-start sm:items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
                             <div className="w-full my-2 sm:my-8">
-                                <KeyWord supabase={supabase} aiAsk={aiAsk} presetIds={keyWordIds} onClose={() => { setShowKeyWord(false); setKeyWordIds(null); if (mainView === 'c1') setC1Reload(n => n + 1); }} />
+                                <KeyWord supabase={supabase} aiAsk={aiAsk} presetIds={keyWordIds} presetNew={keyWordNew} onClose={() => { setShowKeyWord(false); setKeyWordIds(null); setKeyWordNew(null); if (mainView === 'c1') setC1Reload(n => n + 1); }} />
                             </div>
                         </div>
                     )}

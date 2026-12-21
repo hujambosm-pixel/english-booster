@@ -19,7 +19,7 @@ function Highlight({ text, part, cls }) {
     return <>{s.slice(0, k)}<mark className={cls}>{s.slice(k, k + part.length)}</mark>{s.slice(k + part.length)}</>;
 }
 
-export default function MistakesView({ supabase, state, onPractise, contextReady, priorityReady }) {
+export default function MistakesView({ supabase, state, onPractise, contextReady, priorityReady, onCount }) {
     const [rows, setRows] = useState(null);
     const [f, setF] = useState(FILTERS0);
     const [open, setOpen] = useState(null);
@@ -27,6 +27,7 @@ export default function MistakesView({ supabase, state, onPractise, contextReady
     const set = (k, v) => setF(prev => ({ ...prev, [k]: v }));
 
     useEffect(() => { if (state === 'ready') load(); }, [state]);
+    useEffect(() => { if (rows && onCount) onCount(rows.length); }, [rows]);
     async function load() {
         const { data } = await supabase.from('mistakes').select('*').is('deleted_at', null).limit(2000);
         setRows(data || []);

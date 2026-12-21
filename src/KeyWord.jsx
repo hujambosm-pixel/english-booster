@@ -1,6 +1,6 @@
 // 🆕 V17.04 → V17.05: 🔑 Key Word — C1 Advanced Use of English Part 4, from the C1 bank (Cambridge only)
 import React, { useState, useEffect, useRef } from 'react';
-import { RUBRIC, FIRST_NUMBER, ITEMS, generatePrompt, checkItem, solvePrompt, reviewPrompt, sameAnswer, acceptedAnswers, countWords, hasKeyWord,
+import { RUBRIC, FIRST_NUMBER, ITEMS, generatePrompt, checkItem, solvePrompt, reviewPrompt, verifyPrompt, nearDuplicate, sameAnswer, acceptedAnswers, countWords, hasKeyWord,
     markByRules, markPrompt, cleanMark, itemAfterResult, whenText, TAGS, keyHalves } from './keyWord.js';
 import { C1ItemEditor } from './C1Bank.jsx';
 import { tone, confetti } from './fx.js';
@@ -15,7 +15,8 @@ const MODES = [
 const shuffle = a => { const b = [...a]; for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; } return b; };
 const endOfToday = () => { const d = new Date(); d.setHours(23, 59, 59, 999); return d.toISOString(); };
 
-export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) {
+export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, presetNew = null }) {
+    const NEW_N = (presetNew && presetNew.count) || ITEMS; // 🆕 V17.24: "+ → ✨ Create with AI" chooses how many and the structure
     const [mode, setMode] = useState(null);
     const [counts, setCounts] = useState(null);
     const [rows, setRows] = useState([]);          // c1_items rows for this session
@@ -36,7 +37,10 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) 
     const aliveRef = useRef(true);
     const inputRef = useRef(null);
 
-    useEffect(() => { aliveRef.current = true; loadCounts(); if (presetIds && presetIds.length) startList(presetIds); return () => { aliveRef.current = false; }; }, []);
+    const [showRubric, setShowRubric] = useState(false);
+    const [approved, setApproved] = useState({});
+    const allRef = useRef([]);
+    useEffect(() => { aliveRef.current = true; loadCounts(); if (presetIds && presetIds.length) startList(presetIds); else if (presetNew) start('new'); return () => { aliveRef.current = false; }; }, []);
     // 🆕 V17.20: ▶ Practise from the C1 Exam list = exactly the questions you filtered (or the one you picked)
     async function startList(ids) {
         setMode('list'); setErr(''); setIdx(0); setScores([]); setFinished(false); setResult(null); setAnswer(''); setNoMore(false);
@@ -59,7 +63,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) 
         const head = q => q.then(r => r.count || 0);
         const c = sel => supabase.from('c1_items').select('id', { count: 'exact', head: true }).eq('part', 4).is('deleted_at', null);
         const [due, bank, fresh, saved] = await Promise.all([
-            head(c().lte('due', endOfToday())), head(c().eq('source', 'doc')), head(c().eq('source', 'doc').eq('attempts', 0)), head(c().eq('saved', true))
+            head(c().lte('due', endOfToday())), head(c().neq('source', 'ai')), head(c().neq('source', 'ai').eq('attempts', 0)), head(c().eq('saved', true))
         ]);
         if (aliveRef.current) setCounts({ review: due, bank, fresh, saved });
     }
@@ -67,15 +71,16 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) 
     async function start(m) {
         setMode(m); setErr(''); setIdx(0); setScores([]); setFinished(false); setResult(null); setAnswer(''); setNoMore(false);
         if (m === 'new') {
-            const { data } = await base().eq('source', 'doc').limit(200);
-            examplesRef.current = data || [];
-            setRows([]); setTotal(ITEMS);
+            const { data } = await base().limit(1000);
+            examplesRef.current = (data || []).filter(r => r.source !== 'ai' || (r.data && r.data.approved));
+            allRef.current = data || [];
+            setRows([]); setTotal(NEW_N);
             return;
         }
         let q = base();
         if (m === 'review') q = q.lte('due', endOfToday()).order('due', { ascending: true }).limit(ITEMS);
         else if (m === 'saved') q = q.eq('saved', true).order('last_practised', { ascending: true, nullsFirst: true }).limit(40);
-        else q = q.eq('source', 'doc').order('attempts', { ascending: true }).limit(60);
+        else q = q.neq('source', 'ai').order('attempts', { ascending: true }).limit(60);
         const { data, error } = await q;
         if (error) { setErr(error.message); return; }
         let list = data || [];
@@ -90,25 +95,32 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) 
     async function buildNew() {
         const ex = examplesRef.current;
         const avoid = rows.map(r => r.data.key);
-        for (let tryNo = 0; tryNo < 6; tryNo++) {
+        for (let tryNo = 0; tryNo < 8; tryNo++) {
             if (!aliveRef.current) return null;
             try {
-                setGenStatus(tryNo ? `Rejected a question that wasn't exam standard — writing another (${tryNo + 1}/6)…` : 'Writing a question…');
+                setGenStatus(tryNo ? `Rejected a question that wasn't exam standard — writing another (${tryNo + 1}/8)…` : 'Writing a question…');
                 const examples = shuffle(ex).slice(0, 4).map(r => r.data);
-                const focus = Math.random() < 0.6 ? shuffle(TAGS)[0] : '';
+                const focus = presetNew && presetNew.focus ? presetNew.focus : Math.random() < 0.6 ? shuffle(TAGS)[0] : '';
                 const d = await aiAsk(generatePrompt(examples, focus, avoid));
                 if (!d) continue;
                 d.key = String(d.key || '').normalize('NFKC').replace(/[^A-Za-z]/g, '').toUpperCase();
                 d.alternatives = (d.alternatives || []).filter(a => a && !sameAnswer(a, d.answer));
                 const bad = checkItem(d);
                 if (bad) { console.log('[Key Word] rejected by the rules:', bad, d); continue; }
+                if (nearDuplicate(d, [...allRef.current, ...rows])) { console.log('[Key Word] too close to a question already in the bank', d); continue; }
                 setGenStatus('Checking it has one clear answer…');
                 const solved = String(((await aiAsk(solvePrompt(d))) || {}).answer || '');
+                // V17.24: a second blind solve — both solvers must land on an accepted answer
+                const solved2 = String(((await aiAsk(solvePrompt({ ...d, first: d.first }) + '\n(Think step by step about meaning and grammar before answering.)')) || {}).answer || '');
                 const rev = await aiAsk(reviewPrompt(d, solved));
                 if (!rev || rev.ok !== true) { console.log('[Key Word] rejected by the editor:', rev && rev.problems, d); continue; }
                 const extra = (rev.add_alternatives || []).filter(a => a && hasKeyWord(a, d.key) && countWords(a) >= 3 && countWords(a) <= 6 && !acceptedAnswers(d).some(x => sameAnswer(x, a)));
                 d.alternatives = [...d.alternatives, ...extra];
                 if (solved && !acceptedAnswers(d).some(x => sameAnswer(x, solved))) { console.log('[Key Word] the solver found another answer the editor did not accept:', solved, d); continue; }
+                if (!solved || !solved2 || !acceptedAnswers(d).some(x => sameAnswer(x, solved2))) { console.log('[Key Word] the second solver did not reach an accepted answer:', solved2, d); continue; }
+                setGenStatus('Final check by a second examiner…');
+                const ver = await aiAsk(verifyPrompt(d));
+                if (!ver || ver.ok !== true) { console.log('[Key Word] rejected by the final check:', ver && ver.reasons, d); continue; }
                 const tags = (Array.isArray(rev.tags) && rev.tags.length ? rev.tags : Array.isArray(d.tags) ? d.tags : []).filter(t => TAGS.includes(t)).slice(0, 2);
                 if (!Array.isArray(d.parts) || d.parts.length !== 2) d.parts = keyHalves(d);
                 const { data: row, error } = await supabase.from('c1_items').insert({ part: 4, source: 'ai', data: { first: d.first, key: d.key, before: d.before || '', after: d.after || '', answer: d.answer, alternatives: d.alternatives, parts: d.parts, explanation: d.explanation || '' }, tags }).select().single();
@@ -119,20 +131,20 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) 
         return null;
     }
     async function fillNew() {
-        if (buildingRef.current || noMore || rows.length >= ITEMS || rows.length > idx + 1) return;
+        if (buildingRef.current || noMore || rows.length >= NEW_N || rows.length > idx + 1) return;
         buildingRef.current = true;
         const row = await buildNew();
         buildingRef.current = false;
         if (!aliveRef.current) return;
         setGenStatus('');
-        if (row) setRows(prev => prev.length < ITEMS ? [...prev, row] : prev);
+        if (row) setRows(prev => prev.length < NEW_N ? [...prev, row] : prev);
         else { setNoMore(true); setTotal(t => Math.min(t, rows.length)); if (!rows.length) setErr('The AI could not write a question strict enough right now. Try again later, or use 📘 Bank.'); }
     }
 
     const cur = rows[idx];
     const d = cur && cur.data;
     const number = FIRST_NUMBER + idx;
-    const lastIndex = (mode === 'new' ? (noMore ? rows.length : ITEMS) : total) - 1;
+    const lastIndex = (mode === 'new' ? (noMore ? rows.length : NEW_N) : total) - 1;
 
     async function check(given) {
         const text = given !== undefined ? given : answer;
@@ -180,7 +192,9 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) 
         <div className="flex items-start justify-between gap-3 mb-3">
             <div>
                 <h2 className="text-2xl sm:text-3xl font-black main-gradient">🔑 Key Word</h2>
-                <p className="text-sm text-slate-300 mt-1">C1 Advanced · Reading and Use of English Part 4{mode && !finished && cur ? ` · Question ${number} of ${FIRST_NUMBER}–${FIRST_NUMBER + Math.max(0, lastIndex)}` : ''}</p>
+                <p className="text-sm text-slate-300 mt-1">C1 Advanced · Reading and Use of English Part 4 · Key Word Transformation
+                    <button type="button" onClick={() => setShowRubric(v => !v)} title="Exam instructions" className="ml-2 text-slate-400 hover:text-white">ⓘ</button></p>
+                {showRubric && <p className="text-xs text-slate-300 mt-2 p-3 rounded-xl bg-slate-900 border border-white/10 leading-snug">{RUBRIC}</p>}
             </div>
             <button onClick={onClose} title="Close" className="text-slate-400 hover:text-white text-3xl leading-none px-1">×</button>
         </div>
@@ -214,7 +228,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) 
                 <div className="text-6xl">🔑</div>
                 <h2 className="text-2xl font-black text-white">Part 4 · {got} / {scores.length * 2}</h2>
                 <p className={`text-sm font-bold ${got / Math.max(1, scores.length * 2) >= PASS ? 'text-green-300' : 'text-orange-300'}`}>{got / Math.max(1, scores.length * 2) >= PASS ? '✅ Exam pass level (about 65 % or more)' : 'Below exam pass level (about 65 %) — they come back for review'}</p>
-                {mode === 'new' && scores.length < ITEMS && <p className="text-xs text-slate-400">Only {scores.length} new question{scores.length === 1 ? '' : 's'} passed the checks this time.</p>}
+                {mode === 'new' && scores.length < NEW_N && <p className="text-xs text-slate-400">Only {scores.length} new question{scores.length === 1 ? '' : 's'} passed the checks this time.</p>}
                 <div className="text-left rounded-2xl bg-slate-800/60 border border-white/10 divide-y divide-white/5">
                     {scores.map(s => (
                         <div key={s.n} className="px-4 py-2 text-sm flex gap-3"><span className="font-black text-slate-300 w-6">{s.n}</span><span className="flex-1 text-white truncate">{s.d.first}</span><span className={s.marks === 2 ? 'text-green-300' : s.marks === 1 ? 'text-yellow-300' : 'text-red-300'}>{s.marks}/2</span></div>
@@ -231,7 +245,6 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) 
     return (
         <div className="w-full max-w-2xl mx-auto">
             {header}
-            <p className="text-sm text-slate-300 mb-4 leading-snug">{RUBRIC}</p>
             {!cur ? (
                 <div className="p-8 rounded-3xl bg-slate-900 border border-white/10 text-center text-slate-300">
                     {err ? <><p className="text-orange-300">{err}</p><button onClick={() => setMode(null)} className="mt-4 px-6 py-3 rounded-xl bg-slate-700 text-white font-bold">← Back</button></>
@@ -244,24 +257,23 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) 
                         @keyframes kwHalf{0%{box-shadow:0 0 0 0 rgba(250,204,21,.9)}100%{box-shadow:0 0 0 18px rgba(250,204,21,0)}}
                         @keyframes kwPop{0%{transform:scale(.6);opacity:0}60%{transform:scale(1.08);opacity:1}100%{transform:scale(1)}}
                         @media (prefers-reduced-motion: reduce){.kw-anim{animation:none!important}}`}</style>
-                    <div className="rounded-3xl p-5 sm:p-7 bg-white text-slate-900 shadow-2xl relative kw-anim"
+                    <div onClick={() => inputRef.current && inputRef.current.focus()} className="rounded-3xl p-5 sm:p-7 bg-white text-slate-900 shadow-2xl relative kw-anim select-none cursor-default"
                         style={fx === 'bad' ? { animation: 'kwShake .5s' } : fx === 'good' ? { animation: 'kwGlow .8s' } : fx === 'half' ? { animation: 'kwHalf .8s' } : undefined}>
                         <div className="flex gap-3">
-                            <span className="font-black text-lg">{number}</span>
                             <div className="flex-1 space-y-4 text-lg leading-relaxed">
                                 <p>{d.first}</p>
                                 <p className="text-center font-black tracking-wide text-xl">{String(d.key).toUpperCase()}</p>
                                 <p>{d.before} <span className="inline-block min-w-[7rem] border-b-2 border-dotted border-slate-500 px-1 font-bold text-indigo-700">{(result ? result.given : answer.trim()) || '\u00a0'}</span> {d.after}</p>
                             </div>
                         </div>
-                        <span className="absolute top-3 right-4 text-[11px] text-slate-400">{cur.source === 'doc' ? `📘 ${cur.ref || ''}` : '✨ AI'}</span>
+                        <span className="absolute top-3 right-4 text-xs font-bold text-slate-400" title="Question in this session">{cur.source === 'ai' ? '✨ ' : ''}{idx + 1}/{Math.max(idx + 1, lastIndex + 1)}</span>
                     </div>
 
                     {!result && (
                         <>
                             <input ref={inputRef} value={answer} onChange={e => setAnswer(e.target.value)}
                                 onKeyDown={e => { if (e.key === 'Enter' && answer.trim()) { e.preventDefault(); check(); } }}
-                                autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="Write the missing words"
+                                autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="✍️ Write the missing words here"
                                 className="w-full mt-4 p-4 rounded-2xl bg-slate-900 border border-white/10 text-white text-lg focus:border-teal-400 outline-none" />
                             {err && <p className="text-sm text-orange-300 mt-2">{err}</p>}
                             <div className="grid grid-cols-2 gap-2 mt-3">
@@ -292,6 +304,14 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) 
                                 {(cur.tags || []).length > 0 && <div className="text-xs text-slate-400">Tests: {cur.tags.join(', ')}</div>}
                                 <div className="text-xs font-bold text-teal-200">🔁 Comes back {result.next}</div>
                             </div>
+                            {cur.source === 'ai' && !(d.approved || approved[cur.id]) && !cur.deleted_at && (
+                                <div className="p-3 rounded-xl bg-purple-950/40 border border-purple-400/30 text-sm text-purple-100 flex flex-wrap items-center gap-2">
+                                    <span className="flex-1">✨ Written by the AI. Is this question right, as in the real exam?</span>
+                                    <button onClick={async () => { const data = { ...d, approved: true }; await supabase.from('c1_items').update({ data }).eq('id', cur.id); setApproved(a => ({ ...a, [cur.id]: true })); setRows(prev => prev.map(r => r.id === cur.id ? { ...r, data } : r)); }} className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs">👍 Yes, keep it</button>
+                                    <button onClick={() => setEditing(true)} className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-200 font-bold text-xs">✏️ Fix or delete</button>
+                                </div>
+                            )}
+                            {cur.source === 'ai' && (d.approved || approved[cur.id]) && <div className="text-xs text-purple-200">✨✓ You approved this question.</div>}
                             <div className="flex gap-2">
                                 <button onClick={toggleSave} className={`flex-1 py-3 rounded-xl font-black text-sm ${cur.saved ? 'bg-yellow-500 text-slate-900' : 'bg-slate-700 hover:bg-slate-600 text-white'}`}>{cur.saved ? '⭐ Saved' : '☆ Save'}</button>
                                 {!cur.deleted_at ? <button onClick={() => setEditing(true)} title="Edit this question (delete is inside)" className="px-4 py-3 rounded-xl font-bold text-sm bg-slate-800 hover:bg-slate-700 text-slate-200">✏️ Edit</button>

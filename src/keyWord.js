@@ -10,7 +10,7 @@ export const C1_PARTS = [
     { part: 1, name: 'Multiple-choice cloze', icon: '🔘', ready: false },
     { part: 2, name: 'Open cloze', icon: '🕳️', ready: false },
     { part: 3, name: 'Word formation', icon: '🧬', ready: false },
-    { part: 4, name: 'Key word transformation', icon: '🔑', ready: true }
+    { part: 4, name: 'Key Word Transformation', icon: '🔑', ready: true }
 ];
 
 export const C1_SQL = `-- English Booster V17.05 — Cambridge C1 bank (run once in Supabase → SQL Editor)
@@ -169,6 +169,37 @@ ${INVERSION_GUIDE}
 Also give the correct tags: what the item really tests, one or two of: ${TAGS.join(', ')}.
 
 Reply ONLY with JSON: {"ok": true|false, "problems": ["..."], "add_alternatives": ["other correct answers to accept, if any"], "tags": ["..."]}`;
+}
+
+/** 🆕 V17.24: last, adversarial check — a second examiner looks only for reasons to reject the item. */
+export function verifyPrompt(d) {
+    return `You are a Cambridge Assessment English item reviewer. This C1 Advanced Reading and Use of English Part 4 item will be used to prepare a real candidate, so a faulty item is worse than no item. Look ONLY for reasons to reject it.
+
+${d.first}
+${String(d.key).toUpperCase()}
+${d.before} ______ ${d.after}
+Accepted answers: ${acceptedAnswers(d).join(' / ')}
+
+Reject it if ANY of these is true:
+- the two sentences do not mean exactly the same (any change of tense, time, certainty, emphasis or detail);
+- any part of either sentence is unnatural, ungrammatical or not standard British English;
+- there is another correct answer of 3–6 words that is not in the accepted answers;
+- an accepted answer is wrong, or the key word is changed;
+- it is not the kind of transformation Cambridge uses at C1 (a typical item changes the structure AND needs a fixed expression, phrasal verb, collocation or grammar pattern);
+- the gap could be completed by copying words from the first sentence with little change.
+
+Reply ONLY with JSON: {"ok": true|false, "reasons": ["..."]}`;
+}
+/** Too close to a question already in the bank? (same key word and most of the first sentence) */
+export function nearDuplicate(d, rows) {
+    const w = s => new Set(clean(s).split(' ').filter(x => x.length > 2));
+    const a = w(d.first);
+    return rows.some(r => {
+        const e = r.data || {};
+        if (String(e.key || '').toUpperCase() !== String(d.key).toUpperCase()) return false;
+        const b = w(e.first); let n = 0; a.forEach(x => b.has(x) && n++);
+        return n / Math.max(1, Math.min(a.size, b.size)) >= 0.6;
+    });
 }
 
 // ---------------------------------------------------------------------------

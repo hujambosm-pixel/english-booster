@@ -1,7 +1,7 @@
 // 🆕 V17.05: 🎓 C1 Exam (was "C1 Bank") — Cambridge questions, separate from the personal vocabulary list
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { C1_PARTS, C1_SQL, whenText, checkItem, TAGS } from './keyWord.js';
+import { C1_PARTS, C1_SQL, whenText, checkItem, TAGS, solvePrompt, reviewPrompt, sameAnswer, acceptedAnswers } from './keyWord.js';
 
 
 /** Rows to insert from an import file: { items: [...] }, an array, or a full app backup. */
@@ -16,7 +16,9 @@ export function itemsFromFile(parsed) {
 }
 
 /** V17.06: ✏️ edit a C1 question (Part 4 fields), with 🗑 Delete inside. */
-export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose }) {
+export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose, aiAsk }) {
+    const isNew = !row.id; // 🆕 V17.24: "+ → ✍️ Write it myself" uses this form too
+    const [aiCheck, setAiCheck] = useState(null); // { busy } | { ok, problems, solved }
     const d0 = row.data || {};
     const [f, setF] = useState({
         first: d0.first || '', key: d0.key || '', before: d0.before || '', answer: d0.answer || '', after: d0.after || '',
@@ -29,10 +31,26 @@ export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose }) {
     const problem = row.part === 4 ? checkItem(data) : null;
     async function save() {
         setSaving(true);
+        if (isNew) {
+            const { data: saved, error } = await supabase.from('c1_items').insert({ part: row.part || 4, source: 'manual', data, tags }).select().single();
+            setSaving(false);
+            if (error) { alert('❌ ' + error.message); return; }
+            onSaved(saved); return;
+        }
         const { error } = await supabase.from('c1_items').update({ data, tags }).eq('id', row.id);
         setSaving(false);
         if (error) { alert('❌ ' + error.message); return; }
         onSaved({ ...row, data, tags });
+    }
+    async function checkWithAI() {
+        if (!aiAsk) return;
+        setAiCheck({ busy: true });
+        try {
+            const solved = String(((await aiAsk(solvePrompt(data))) || {}).answer || '');
+            const rev = await aiAsk(reviewPrompt(data, solved));
+            const other = solved && !acceptedAnswers(data).some(x => sameAnswer(x, solved)) ? solved : '';
+            setAiCheck({ ok: !!(rev && rev.ok) && !other, problems: [...((rev && rev.problems) || []), ...(other ? [`A solver answered "${other}": add it to "Also accepted" if it is correct.`] : [])], add: (rev && rev.add_alternatives) || [] });
+        } catch (e) { setAiCheck({ ok: false, problems: ['The AI check could not run: ' + (e.message || e)] }); }
     }
     async function remove() {
         if (!confirm('Delete this question from the C1 bank?')) return;
@@ -54,8 +72,8 @@ export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose }) {
         <div className="fixed inset-0 bg-black/90 flex items-start sm:items-center justify-center p-3 overflow-y-auto" style={{ zIndex: 300 }}>
             <div className="glass-card rounded-3xl w-full max-w-xl p-5 sm:p-6 space-y-3 my-4">
                 <div className="flex items-center justify-between">
-                    <h2 className="text-xl font-black main-gradient">✏️ Edit question</h2>
-                    <span className="text-xs text-slate-400">{row.source === 'doc' ? `📘 ${row.ref || ''}` : '✨ AI'} · Part {row.part}</span>
+                    <h2 className="text-xl font-black main-gradient">{isNew ? '✍️ Add a question' : '✏️ Edit question'}</h2>
+                    <span className="text-xs text-slate-400">{isNew ? '' : row.source === 'ai' ? '✨ · ' : '✍️ · '}Part {row.part || 4} · {(C1_PARTS.find(p => p.part === (row.part || 4)) || {}).name}</span>
                 </div>
                 {field('First sentence', 'first', 2)}
                 {field('Key word', 'key')}
@@ -73,12 +91,19 @@ export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose }) {
                         ))}
                     </div>
                 </div>
-                <div className="p-3 rounded-xl bg-white text-slate-900 text-sm">{data.first}<div className="text-center font-black my-1">{data.key}</div>{data.before} <b className="text-indigo-700 underline">{data.answer}</b> {data.after}</div>
-                {problem && <p className="text-sm text-orange-300">⚠ {problem}</p>}
+                <div className="text-[11px] uppercase font-black text-slate-400 tracking-widest">Preview — as in the exam</div>
+                <div className="p-3 rounded-xl bg-white text-slate-900 text-sm select-none">{data.first}<div className="text-center font-black my-1">{data.key}</div>{data.before} <b className="text-indigo-700 underline">{data.answer}</b> {data.after}</div>
+                {problem ? <p className="text-sm text-orange-300">⚠ {problem}</p> : <p className="text-sm text-green-300">✓ Follows the Part 4 rules (key word unchanged, 3–6 words)</p>}
+                {aiAsk && !problem && <div className="text-sm">
+                    <button type="button" onClick={checkWithAI} disabled={aiCheck && aiCheck.busy} className="px-3 py-2 rounded-lg bg-purple-700 hover:bg-purple-600 text-white font-bold text-xs disabled:opacity-50">{aiCheck && aiCheck.busy ? 'Checking…' : '✨ Check with AI (optional)'}</button>
+                    {aiCheck && !aiCheck.busy && (aiCheck.ok ? <span className="ml-2 text-green-300">✓ The AI found no problem.</span>
+                        : <div className="mt-2 text-orange-200 text-xs space-y-1">{(aiCheck.problems || []).map((p, i) => <div key={i}>⚠ {p}</div>)}</div>)}
+                    {aiCheck && aiCheck.add && aiCheck.add.length > 0 && <div className="mt-1 text-xs text-slate-300">Other answers it would accept: {aiCheck.add.join(' · ')}</div>}
+                </div>}
                 <div className="flex gap-2 pt-1">
-                    <button onClick={remove} className="px-4 py-3 rounded-xl bg-red-900/50 hover:bg-red-800 text-red-200 font-bold text-sm">🗑 Delete</button>
+                    {!isNew && <button onClick={remove} className="px-4 py-3 rounded-xl bg-red-900/50 hover:bg-red-800 text-red-200 font-bold text-sm">🗑 Delete</button>}
                     <button onClick={onClose} className="flex-1 py-3 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-bold text-sm">Cancel</button>
-                    <button onClick={save} disabled={saving} className="flex-1 py-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-black text-sm disabled:opacity-50">{saving ? 'Saving…' : 'Save'}</button>
+                    <button onClick={save} disabled={saving || (isNew && !!problem)} className="flex-1 py-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-black text-sm disabled:opacity-50">{saving ? 'Saving…' : 'Save'}</button>
                 </div>
             </div>
         </div>,
@@ -113,13 +138,15 @@ export function c1Status(r) {
     return 'learning';
 }
 const STATUS = { new: ['🆕 Not done', 'text-slate-200'], due: ['🔁 Due today', 'text-orange-300'], learning: ['📈 Learning', 'text-sky-300'], learnt: ['✅ Learnt', 'text-green-300'] };
-const SOURCES = { test: '📘 Official tests', example: '📗 Examples', ai: '✨ Made by AI' };
-const srcOf = r => r.source === 'ai' ? 'ai' : /^test/i.test(r.ref || '') ? 'test' : 'example';
+const SOURCES = { mine: '✍️ Added by me', ai: '✨ Made by AI' };
+const srcOf = r => r.source === 'ai' ? 'ai' : 'mine';
+const srcIcon = r => r.source === 'ai' ? (r.data && r.data.approved ? '✨✓' : '✨') : '✍️';
+const srcTip = r => r.source === 'ai' ? (r.data && r.data.approved ? 'Made by AI · approved by you' : 'Made by AI · not approved yet') : 'Added by me';
 const marksCls = v => v === 2 ? 'text-green-300' : v === 1 ? 'text-yellow-300' : 'text-red-300';
 const FILTERS0 = { search: '', fav: false, src: '', status: '', tag: '', sort: 'ref' };
 
 // 🆕 V17.20: 🎓 C1 Exam — the list as a table (filters, counter, 🧹, ⭐, ▶ practise the filtered questions)
-export default function C1Bank({ supabase, state, onPractise }) {
+export default function C1Bank({ supabase, state, onPractise, onCount, onPart, onTag, aiAsk, addRequest }) {
     const [part, setPart] = useState(4);
     const [all, setAll] = useState(null);
     const [f, setF] = useState(FILTERS0);
@@ -130,6 +157,11 @@ export default function C1Bank({ supabase, state, onPractise }) {
     const set = (k, v) => setF(prev => ({ ...prev, [k]: v }));
 
     useEffect(() => { if (state === 'ready') load(); }, [state, part]);
+    useEffect(() => { onPart && onPart(part); }, [part]);
+    useEffect(() => { onTag && onTag(f.tag); }, [f.tag]);
+    useEffect(() => { if (all && onCount) onCount(all.length); }, [all]);
+    // "+ → ✍️ Write it myself" from the header opens an empty editor for the active part
+    useEffect(() => { if (addRequest) setEditing({ part, data: {}, tags: [] }); }, [addRequest]);
     async function load() {
         setAll(null);
         const out = [];
@@ -229,7 +261,7 @@ export default function C1Bank({ supabase, state, onPractise }) {
                                     <td className="p-2">{star(r)}</td>
                                     <td className="p-2"><div className="text-white">{d.first}</div>{keyLine(d)}</td>
                                     <td className="p-2">{(r.tags || []).map(t => <span key={t} className="inline-block whitespace-nowrap px-2 py-0.5 mr-1 mb-1 rounded-full bg-slate-800 text-slate-300 text-[11px] font-bold">{t}</span>)}</td>
-                                    <td className="p-2 whitespace-nowrap text-slate-300">{SOURCES[srcOf(r)].split(' ')[0]} {r.ref || ''}</td>
+                                    <td className="p-2 text-base" title={srcTip(r)}>{srcIcon(r)}</td>
                                     <td className="p-2 text-slate-300">{r.attempts || <span className="text-slate-600">0</span>}</td>
                                     <td className="p-2">{mk(r, 'last_marks')}</td><td className="p-2">{mk(r, 'best_marks')}</td>
                                     <td className="p-2">{statusCell(r)}</td>
@@ -241,15 +273,15 @@ export default function C1Bank({ supabase, state, onPractise }) {
                     {/* mobile: cards */}
                     <div className="md:hidden space-y-2">{list.map(r => { const d = r.data || {}; return (
                         <div key={r.id} onClick={() => toggle(r.id)} className="p-3 rounded-xl bg-slate-900/60 border border-white/10">
-                            <div className="flex items-center justify-between gap-2"><span className="flex items-center gap-2">{star(r)}<span className="text-xs text-slate-400">{SOURCES[srcOf(r)].split(' ')[0]} {r.ref || ''}</span></span>{statusCell(r)}</div>
+                            <div className="flex items-center justify-between gap-2"><span className="flex items-center gap-2">{star(r)}<span className="text-sm" title={srcTip(r)}>{srcIcon(r)}</span></span>{statusCell(r)}</div>
                             <div className="text-white text-sm mt-1.5">{d.first}</div>{keyLine(d)}
                             <div className="flex items-center justify-between mt-1.5"><span className="text-[11px] text-slate-400">{(r.tags || []).join(' · ')}{r.attempts ? ` · last ${r.last_marks}/2 · best ${r.best_marks}/2` : ''}</span>{actions(r)}</div>
                             {open === r.id && <div className="mt-2">{detail(r)}</div>}
                         </div>); })}</div>
                     {all !== null && !list.length && <div className="p-6 text-center text-slate-400 text-sm">{rows.length ? 'No questions match these filters.' : 'No questions yet. Use ✨ New in the Key Word exercise.'}</div>}
 
-                    {editing && <C1ItemEditor supabase={supabase} row={editing} onClose={() => setEditing(null)}
-                        onSaved={r => { setAll(prev => prev.map(x => x.id === r.id ? r : x)); setEditing(null); }}
+                    {editing && <C1ItemEditor supabase={supabase} aiAsk={aiAsk} row={editing} onClose={() => setEditing(null)}
+                        onSaved={r => { setAll(prev => prev.some(x => x.id === r.id) ? prev.map(x => x.id === r.id ? r : x) : [...prev, r]); setEditing(null); }}
                         onDeleted={id => { setAll(prev => prev.filter(x => x.id !== id)); setEditing(null); }} />}
                 </>
             )}
