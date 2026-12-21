@@ -2609,7 +2609,7 @@ Reply ONLY: {"usage":"...","alternative":"..."}`
             const [mainView, setMainView] = useState('vocab'); // 🆕 V17.05: vocab | c1 | mistakes
             const [c1State, setC1State] = useState('checking'); // 🆕 V17.05: is the c1_items table there?
             const [mistakesState, setMistakesState] = useState('checking'); // 🆕 V17.07
-            const [mistakesAutoSave, setMistakesAutoSave] = useState(() => localStorage.getItem('mistakes_autosave') === 'on');
+            const [mistakesAutoSave, setMistakesAutoSave] = useState(() => localStorage.getItem('mistakes_autosave2') !== 'off'); // V17.22: on by default
             const [mistakesPriorityReady, setMistakesPriorityReady] = useState(null); // 🆕 V17.20: has the "priority" column?
             const [mistakesContextReady, setMistakesContextReady] = useState(null); // 🆕 V17.11: has the "context" column?
             const sessionMistakesRef = useRef(null); // 🆕 V17.07: Talk text in Today, shown on the screen between steps
@@ -6114,7 +6114,7 @@ Return ONLY the JSON object.`;
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
                     if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.21', tables };
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.22', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
@@ -8171,7 +8171,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.21</span>
+                                        English Booster <span className="version-text">v17.22</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -8671,7 +8671,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             </div>
                                         )}
                                         <label className="flex items-start gap-2 text-xs text-slate-300 mt-3 cursor-pointer">
-                                            <input type="checkbox" checked={mistakesAutoSave} onChange={e => { setMistakesAutoSave(e.target.checked); localStorage.setItem('mistakes_autosave', e.target.checked ? 'on' : 'off'); }} className="mt-0.5" />
+                                            <input type="checkbox" checked={mistakesAutoSave} onChange={e => { setMistakesAutoSave(e.target.checked); localStorage.setItem('mistakes_autosave2', e.target.checked ? 'on' : 'off'); }} className="mt-0.5" />
                                             <span>🩹 Save clear errors (❌) to My mistakes automatically. <span className="text-slate-400">Off: you choose in each correction. 💡 "more natural" suggestions are always your choice.</span></span>
                                         </label>
                                         <label className="block text-xs text-slate-300 mt-3">About me <span className="text-slate-400">(optional — used by 💬 My Sentence to ask about your real life)</span>

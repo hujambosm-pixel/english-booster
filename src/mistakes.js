@@ -114,6 +114,21 @@ Reply ONLY with JSON:
  * Code filter on the AI list. Returns { candidates, slips }.
  * candidates get `checked` = saved by default (clear systematic errors only; 💡 are always the learner's call).
  */
+/** True when the mistake is about one of the target words/expressions (target may be a comma list). */
+export function touchesTarget(nw, nc, target) {
+    const words = s => s.split(' ').filter(x => x.length > 2);
+    for (const t of String(target || '').split(/[,;\n]/)) {
+        const nt = norm(t);
+        if (!nt) continue;
+        if (nw.includes(nt) || nt.includes(nw) || nc.includes(nt)) return true;
+        const tw = words(nt);
+        if (tw.length && tw.every(x => nw.includes(x) || nc.includes(x))) return true;
+        // a misspelt target word ("watreway" for "waterway")
+        if (nw.split(' ').some(w => tw.some(x => x.length > 3 && editDistance(w, x) <= 2))) return true;
+    }
+    return false;
+}
+
 export function filterItems(raw, text, target = '', voice = false) {
     const list = Array.isArray(raw && raw.items) ? raw.items : [];
     const t = ' ' + norm(text) + ' ';
@@ -130,9 +145,9 @@ export function filterItems(raw, text, target = '', voice = false) {
         if (nw.split(' ').length > 6 || nc.split(' ').length > 8) continue;   // V17.10: a sentence rewrite is not a learnable mistake
         const key = kind + '|' + patternKey(pattern);
         if (seen.has(key)) continue; seen.add(key);
-        // V17.10: the meaning of the target expression is judged by the exercise, not here (form slips still count)
-        const nt = norm(target);
-        if (nt && nt.split(' ').every(x => nw.includes(x)) && !['grammar', 'spelling', 'word form'].includes(it.category)) continue;
+        // V17.22: anything about the target words themselves (spelling, form, meaning, use) is judged by the exercise
+        // and goes to My vocabulary's review, never to My mistakes
+        if (touchesTarget(nw, nc, target)) continue;
         const category = CATEGORIES.includes(it.category) ? it.category : (kind === 'natural' ? 'word choice' : 'grammar');
         if (voice && category === 'spelling') continue;          // V17.20: speech transcription errors aren't the learner's
         const pr = Number(it.priority);

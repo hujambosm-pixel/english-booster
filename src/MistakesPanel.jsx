@@ -32,7 +32,7 @@ export default function MistakesPanel({ supabase, aiAsk, text, context, exercise
                     if (auto.length) {
                         const r = await saveMistakes(supabase, auto, { sentence: text, exercise, context, withContext, withPriority });
                         setAutoUndo(r.undo);
-                        setSavedMsg(`🩹 Saved automatically: ${auto.map(a => a.pattern).join(' · ')}${r.repeated ? ` (${r.repeated} repeated)` : ''}`);
+                        setSavedMsg(`🩹 ${auto.length} saved to My mistakes: ${auto.map(a => a.pattern).join(' · ')}${r.repeated ? ` (${r.repeated} already there, counted again)` : ''}`);
                         list = list.map(i => auto.includes(i) ? { ...i, saved: true } : i);
                     }
                 }
@@ -76,14 +76,15 @@ export default function MistakesPanel({ supabase, aiAsk, text, context, exercise
     };
 
     // V17.11: automatic mode stays out of the way — one line, with Undo and the rest on demand
-    if (autoSave && !expanded && phase !== 'loading') {
-        const rest = items.filter(i => !i.saved).length + slips.length;
+    if (autoSave && !expanded) {
+        if (phase === 'loading') return null; // V17.22: works in the background
+        const rest = items.filter(i => !i.saved).length;
         if (!savedMsg && !rest) return null;
         return (
             <div className="mt-3 px-3 py-2 rounded-xl bg-slate-900/70 border border-orange-400/20 text-xs text-slate-300 flex flex-wrap items-center gap-2 text-left">
-                <span className="flex-1">{savedMsg || '🩹 Nothing saved automatically.'}</span>
+                <span className="flex-1">{savedMsg || '🩹 Nothing new for My mistakes.'}</span>
                 {autoUndo && autoUndo.length > 0 && <button onClick={async () => { await undoSave(supabase, autoUndo); setAutoUndo(null); setSavedMsg('↩ Undone — nothing saved.'); setItems(prev => prev.map(i => ({ ...i, saved: false, checked: false }))); }} className="font-bold text-orange-300 hover:text-white">↩ Undo</button>}
-                {rest > 0 && <button onClick={() => setExpanded(true)} className="font-bold text-slate-200 hover:text-white">{rest} more to review ▸</button>}
+                {rest > 0 && <button onClick={() => setExpanded(true)} title="💡 more natural and doubtful items are never saved on their own" className="font-bold text-slate-200 hover:text-white">{rest} suggestion{rest === 1 ? '' : 's'} ▸</button>}
             </div>
         );
     }
