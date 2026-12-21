@@ -185,7 +185,8 @@ export default function FixIt({ supabase, aiAsk, inSession, onClose, limit = SES
                     </>
                 ) : <>
                     <div className="text-xs text-white/75 mt-2">
-                        {cur.context ? <>From {EXERCISE_LABEL[cur.exercise] || cur.exercise}{cur.exercise === 'translation' ? ' · ' : ' · '}<i>«{cur.context}»</i></> : <>From {EXERCISE_LABEL[cur.exercise] || cur.exercise}</>}
+                        {cur.context && /^Tutor: /.test(cur.context) ? <>{EXERCISE_LABEL[cur.exercise] || cur.exercise} · the tutor asked: <i>«{cur.context.replace(/^Tutor: /, '')}»</i></>
+                            : cur.context ? <>From {EXERCISE_LABEL[cur.exercise] || cur.exercise} · <i>«{cur.context}»</i></> : <>From {EXERCISE_LABEL[cur.exercise] || cur.exercise}</>}
                     </div>
                     {(snip.pre || snip.post) && <div className="text-xs text-white/60 mt-1">Only the part with the mistake</div>}
                     <div className="text-sm text-white/90 mt-3">There is <b>1 {cur.kind === 'natural' ? 'part that doesn\'t sound natural' : 'mistake'}</b>. Change only what is wrong:</div>

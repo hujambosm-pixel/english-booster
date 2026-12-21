@@ -1,8 +1,8 @@
 // 🆕 V17.07: "🩹 For My mistakes" — shown under the correction of a vocabulary exercise. The learner decides what is kept.
 import React, { useState, useEffect } from 'react';
-import { extractPrompt, filterItems, saveMistakes, knownCounts, patternKey, undoSave } from './mistakes.js';
+import { extractPrompt, filterItems, assignTurns, dialogueText, saveMistakes, knownCounts, patternKey, undoSave } from './mistakes.js';
 
-export default function MistakesPanel({ supabase, aiAsk, text, context, exercise, target, wordId, state, autoSave, withContext, withPriority, voice }) {
+export default function MistakesPanel({ supabase, aiAsk, text, context, exercise, target, wordId, state, autoSave, withContext, withPriority, voice, turns }) {
     const [phase, setPhase] = useState('loading'); // loading | ready | saved | none | error
     const [items, setItems] = useState([]);
     const [slips, setSlips] = useState([]);
@@ -17,8 +17,11 @@ export default function MistakesPanel({ supabase, aiAsk, text, context, exercise
         let alive = true;
         (async () => {
             try {
-                const raw = await aiAsk(extractPrompt({ text, context, exercise, target, voice }));
-                const { candidates, slips: sl } = filterItems(raw, text, target, voice);
+                // V17.21: Talk sends question/answer pairs, so each mistake keeps its own question and sentence
+                const useTurns = Array.isArray(turns) && turns.length > 0;
+                const raw = await aiAsk(extractPrompt({ text, context, exercise, target, voice, dialogue: useTurns ? dialogueText(turns) : null }));
+                let { candidates, slips: sl } = filterItems(raw, text, target, voice);
+                if (useTurns) { const ri = (raw && raw.items) || []; candidates = assignTurns(candidates, turns, ri); sl = assignTurns(sl, turns, ri); }
                 if (!alive) return;
                 const kn = await knownCounts(supabase, [...candidates, ...sl]);
                 if (!alive) return;

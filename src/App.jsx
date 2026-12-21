@@ -1515,6 +1515,17 @@ WRITTEN CHAT RULES:
             }
 
             // 🆕 V17.07: everything the learner said or wrote in Talk to me, for My mistakes
+            // 🆕 V17.21: the conversation as { q: tutor's question, a: learner's answer } pairs
+            function talkTurns() {
+                const msgs = liveMode === 'text' ? (liveCardsRef.current || []).flatMap(c => c.messages || []) : (liveTranscript || []);
+                const out = []; let q = '';
+                for (const m of msgs) {
+                    if (!m || !m.text) continue;
+                    if (m.role === 'user') { const last = out[out.length - 1]; if (last && last.q === q) last.a += ' ' + m.text; else out.push({ q, a: m.text }); }
+                    else if (m.role === 'assistant') q = m.text;
+                }
+                return out.slice(-40);
+            }
             function talkLearnerText() {
                 const parts = liveMode === 'text'
                     ? (liveCardsRef.current || []).flatMap(c => (c.messages || []).filter(m => m.role === 'user').map(m => m.text))
@@ -1721,7 +1732,7 @@ WRITTEN CHAT RULES:
                     setLiveEval(prev => ({ ...prev, saving: false, saved: ok, failed: items.length - ok }));
                     if (liveMode === 'voice' || voiceSwapRef.current) localStorage.setItem('talk_voice_done', localDay()); // 🆕 V16.3
                     voiceSwapRef.current = false;
-                    if (todayRunRef.current) { sessionMistakesRef.current = { text: talkLearnerText(), voice: liveMode !== 'text', target: (liveWordsRef.current || []).map(w => w.vocabulary).join(', ') }; setTimeout(() => closeLiveModal(), 900); } // 🆕 V17.0: next step
+                    if (todayRunRef.current) { sessionMistakesRef.current = { text: talkLearnerText(), turns: talkTurns(), voice: liveMode !== 'text', target: (liveWordsRef.current || []).map(w => w.vocabulary).join(', ') }; setTimeout(() => closeLiveModal(), 900); } // 🆕 V17.0: next step
                     else loadToday();
                     return;
                 }
@@ -6103,7 +6114,7 @@ Return ONLY the JSON object.`;
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
                     if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.20', tables };
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.21', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
@@ -8160,7 +8171,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.20</span>
+                                        English Booster <span className="version-text">v17.21</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
@@ -13554,7 +13565,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     })}
                                                 </div>
                                                 {/* 🆕 V17.07 */}
-                                                {!todayRunRef.current && <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} withPriority={mistakesPriorityReady} exercise="talk" voice={liveMode !== 'text'}
+                                                {!todayRunRef.current && <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} withPriority={mistakesPriorityReady} exercise="talk" voice={liveMode !== 'text'} turns={talkTurns()}
                                                     text={talkLearnerText()} target={(liveWordsRef.current || []).map(w => w.vocabulary).join(', ')} context={`Conversation with the tutor practising: ${(liveWordsRef.current || []).map(w => w.vocabulary).join(', ')}`} />}
                                                 {liveEval.saved !== undefined ? (
                                                     <div className="flex flex-col gap-3">
@@ -13988,7 +13999,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             </div>
                                         )}
                                         {v.talkMistakes && v.talkMistakes.text && (
-                                            <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} withPriority={mistakesPriorityReady} exercise="talk" voice={!!v.talkMistakes.voice} text={v.talkMistakes.text} target={v.talkMistakes.target} context={`Conversation with the tutor practising: ${v.talkMistakes.target}`} />
+                                            <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} withPriority={mistakesPriorityReady} exercise="talk" voice={!!v.talkMistakes.voice} turns={v.talkMistakes.turns} text={v.talkMistakes.text} target={v.talkMistakes.target} context={`Conversation with the tutor practising: ${v.talkMistakes.target}`} />
                                         )}
                                         {ok && v.timeUp && (
                                             <div className="eb-anim p-4 rounded-2xl bg-orange-900/30 border border-orange-500/40 text-orange-100" style={{ animation: 'ebPop .4s .3s ease-out both' }}>
@@ -14056,7 +14067,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                             <div className="font-black text-white text-xl">{v.t.streak} day{v.t.streak === 1 ? '' : 's'} in a row</div>
                                         </div>
                                         {v.talkMistakes && v.talkMistakes.text && (
-                                            <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} withPriority={mistakesPriorityReady} exercise="talk" voice={!!v.talkMistakes.voice} text={v.talkMistakes.text} target={v.talkMistakes.target} context={`Conversation with the tutor practising: ${v.talkMistakes.target}`} />
+                                            <MistakesPanel supabase={supabase} aiAsk={aiAsk} state={mistakesState} autoSave={mistakesAutoSave} withContext={mistakesContextReady} withPriority={mistakesPriorityReady} exercise="talk" voice={!!v.talkMistakes.voice} turns={v.talkMistakes.turns} text={v.talkMistakes.text} target={v.talkMistakes.target} context={`Conversation with the tutor practising: ${v.talkMistakes.target}`} />
                                         )}
                                         <div className="eb-anim space-y-2" style={{ animation: 'ebPop .4s .65s ease-out both' }}>
                                             {mistakesDue > 0 && <button onClick={() => { closeSessionScreen(); setShowFixIt(true); }} className="w-full py-4 rounded-2xl bg-orange-700 hover:bg-orange-600 text-white font-black">🩹 Fix {mistakesDue} mistake{mistakesDue > 1 ? 's' : ''} (~{Math.max(2, Math.round(mistakesDue * 0.6))} min)</button>}

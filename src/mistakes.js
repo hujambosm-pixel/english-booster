@@ -68,10 +68,25 @@ export function sentenceOf(text, wrong, aiSentence) {
     return hit || t;
 }
 
-export function extractPrompt({ text, context, exercise, target, voice }) {
-    return `You are an experienced C1 English teacher reviewing what a Spanish-speaking learner wrote or said.
-${context ? `CONTEXT (what they were answering or translating): "${context}"\n` : ''}${target ? `Target expression they were practising: "${target}"\n` : ''}LEARNER'S ENGLISH: "${text}"
+/** 🆕 V17.21: Talk = pairs of { q: the tutor's question, a: the learner's answer } */
+export function dialogueText(turns) {
+    return turns.map((t, i) => `[${i + 1}] TUTOR: ${String(t.q || '(start)').slice(0, 400)}\n[${i + 1}] LEARNER: ${t.a}`).join('\n');
+}
+/** Put each item on its own turn: the sentence comes from that answer, the context is the tutor's question. */
+export function assignTurns(items, turns, rawItems = []) {
+    return items.map(it => {
+        const raw = rawItems.find(r => String(r.wrong || '').trim() === it.wrong) || {};
+        let k = Number(raw.turn) - 1;
+        const has = i => i >= 0 && i < turns.length && String(turns[i].a).toLowerCase().includes(it.wrong.toLowerCase());
+        if (!has(k)) k = turns.findIndex((_, i) => has(i));
+        if (k < 0) return it;
+        return { ...it, sentence: sentenceOf(turns[k].a, it.wrong, raw.sentence), context: turns[k].q ? `Tutor: ${String(turns[k].q).slice(0, 600)}` : it.context };
+    });
+}
 
+export function extractPrompt({ text, context, exercise, target, voice, dialogue }) {
+    return `You are an experienced C1 English teacher reviewing what a Spanish-speaking learner wrote or said.
+${context ? `CONTEXT (what they were answering or translating): "${context}"\n` : ''}${target ? `Target expression they were practising: "${target}"\n` : ''}${dialogue ? `CONVERSATION (numbered turns; judge ONLY the LEARNER lines — the TUTOR lines are just context):\n${dialogue}\n` : `LEARNER'S ENGLISH: "${text}"\n`}
 List only LANGUAGE problems worth learning from, of TWO kinds:
 - "error": a careful Cambridge examiner would mark it WRONG (grammar, preposition, collocation, word form, word choice, spelling).
 - "natural": it is grammatically correct, but a native speaker would CLEARLY and almost always say it differently (e.g. "less fast" → "slower", "make a photo" → "take a photo", a structure translated from Spanish). A simple but correct word is NOT a problem: "helps visitors (to) move" is fine English and must NOT be listed. Do not list mere alternatives or "more formal" versions.
@@ -85,13 +100,13 @@ STRICT RULES:
 
 Ignore completely: capital letters, final punctuation, missing accents, British/American variants, and anything in the CONTEXT.${voice ? `
 This text is a SPEECH TRANSCRIPTION: never list spelling, punctuation or wrongly transcribed words (e.g. "tide to" for "tied to") — the learner spoke, they didn't write. Only grammar, vocabulary, collocations and structures count.` : ''}
-Each line of the text is a separate turn: "sentence" must be the learner's sentence that contains the problem, copied EXACTLY (max 40 words).
+Each line of the text is a separate turn: "sentence" must be the learner's sentence that contains the problem, copied EXACTLY (max 40 words).${dialogue ? ' "turn" = the number of the LEARNER line where it is.' : ''}
 "priority": 3 = critical (a basic error a C1 examiner penalises heavily or that changes/blocks the meaning: tense, agreement, word order, wrong word, false friend), 2 = important (prepositions, collocations, structures, word form), 1 = minor (spelling slips and "natural" items).
 For each problem, say if it is SYSTEMATIC (shows a rule or usage the learner doesn't master) or a SLIP (an obvious typing mistake, a missing or repeated letter/word that the learner clearly knows).
 Give a short reusable "pattern" that names the rule, e.g. "depend on", "regret + -ing", "take a photo", "Little + did + base form", "explain something to someone".
 
 Reply ONLY with JSON:
-{"items": [{"kind": "error|natural", "category": "${CATEGORIES.join('|')}", "wrong": "exact words from the learner", "correct": "the corrected words", "pattern": "short rule", "explanation": "max 20 words, for the learner", "sentence": "the learner's sentence that contains it", "priority": 1|2|3, "systematic": true|false, "clear": true|false}]}
+{"items": [{"kind": "error|natural", "category": "${CATEGORIES.join('|')}", "wrong": "exact words from the learner", "correct": "the corrected words", "pattern": "short rule", "explanation": "max 20 words, for the learner", "sentence": "the learner's sentence that contains it", ${dialogue ? '"turn": <number>, ' : ''}"priority": 1|2|3, "systematic": true|false, "clear": true|false}]}
 "clear" = false if you are not sure it is really a problem. Use an empty list if there is nothing worth learning.`;
 }
 
@@ -139,8 +154,9 @@ export function filterItems(raw, text, target = '', voice = false) {
 export async function saveMistakes(supabase, items, { sentence, exercise, context, withContext, withPriority }) {
     let added = 0, repeated = 0;
     const undo = []; // V17.11: what to reverse if the learner presses Undo
-    const ctx = withContext && context ? { context: String(context).slice(0, 1000) } : {};
-    for (const it of items) {
+        for (const it of items) {
+        const c = it.context || context; // V17.21: Talk items carry their own tutor question
+        const ctx = withContext && c ? { context: String(c).slice(0, 1000) } : {};
         const pk = patternKey(it.pattern);
         const { data: existing } = await supabase.from('mistakes').select('id, count, mastered_at').eq('pattern_key', pk).eq('kind', it.kind).is('deleted_at', null).limit(1);
         if (existing && existing.length) {
@@ -200,6 +216,15 @@ const hasPhrase = (text, phrase) => { const p = normFix(phrase); return !!p && (
 export function fixSnippet(sentence, wrong, maxWords = 9) {
     const s = String(sentence || '');
     if (s.length <= 140 || !wrong) return { pre: '', text: s, post: '' };
+    // V17.21: never cross into other sentences — first keep only the sentence that has the mistake
+    const parts = s.split(/(?<=[.!?])\s+/);
+    if (parts.length > 1) {
+        const k = parts.findIndex(x => x.toLowerCase().includes(String(wrong).toLowerCase()));
+        if (k >= 0) {
+            const inner = fixSnippet(parts[k], wrong, maxWords);
+            return { pre: [parts.slice(0, k).join(' '), inner.pre].filter(Boolean).join(' '), text: inner.text, post: [inner.post, parts.slice(k + 1).join(' ')].filter(Boolean).join(' ') };
+        }
+    }
     const i = s.toLowerCase().indexOf(String(wrong).toLowerCase());
     if (i < 0) return { pre: '', text: s, post: '' };
     const before = s.slice(0, i).split(' '), after = s.slice(i + wrong.length).split(' ');
