@@ -102,10 +102,11 @@ export default function FixIt({ supabase, aiAsk, inSession, onClose, limit = SES
     }
     function next() {
         if (idx + 1 < rows.length) setIdx(idx + 1);
-        else {
-            setFinished(true);
-            if (results.length && results.filter(r => r.verdict === 'correct').length / results.length >= 0.65) tone('done');
-        }
+        else if (results.length) {
+            // V17.23: no summary screen — every answer already showed its result, so Finish closes straight away
+            if (results.filter(r => r.verdict === 'correct').length / results.length >= 0.65) tone('done');
+            onClose();
+        } else setFinished(true); // skipped them all: offer to start again
     }
 
     const header = (
