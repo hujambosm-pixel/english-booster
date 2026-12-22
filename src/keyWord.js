@@ -114,8 +114,15 @@ OFFICIAL RULES (all must hold):
 - There must be ONE clear answer (list only true variants in "alternatives").
 - The words just before and after the gap must not be repeated inside the answer.
 ${focusTag ? `- Focus this item on: ${focusTag}.\n` : ''}${focusTag === 'inversion' ? `\n${INVERSION_GUIDE}\n` : ''}${avoidKeys.length ? `- Do not use these key words: ${avoidKeys.join(', ')}.\n` : ''}
-Reply ONLY with JSON:
-{"first": "...", "key": "WORD", "before": "...", "after": "...", "answer": "...", "alternatives": ["..."], "parts": ["part 1", "part 2"], "explanation": "what is tested, in one short sentence", "tags": ["one or two of: ${TAGS.join(', ')}"]}`;
+HOW TO WORK:
+1. Choose the fixed expression, phrasal verb, idiom or pattern you want to test, and take the KEY WORD from it (a meaningful word such as ACCOUNT, NOTICE, SUCCESSION, LOOKED; never a word like THAN, THAT, OF).
+2. Write the complete second sentence with that expression.
+3. Write the first sentence: the same idea in ordinary words, WITHOUT the key word and without that expression.
+4. "answer" = 3–6 consecutive words of the second sentence that contain the key word. At least two of the other words must be absent from the first sentence. Someone who does not know the expression must not be able to guess it.
+5. Read the second sentence aloud: it must be complete, natural and with nothing repeated.
+
+Reply ONLY with JSON ("second" is the WHOLE sentence, with the answer in it, no gap):
+{"first": "...", "key": "WORD", "second": "...", "answer": "...", "alternatives": ["..."], "parts": ["part 1", "part 2"], "explanation": "the expression and the grammar tested, in one short sentence", "tags": ["one or two of: ${TAGS.join(', ')}"]}`;
 }
 
 /** Code checks on any item (generated or imported). Returns an error string, or null when it is valid. */
@@ -135,8 +142,25 @@ export function checkItem(d) {
     const aw = clean(d.answer).split(' '), bw = clean(before).split(' ').filter(Boolean), fw = clean(after).split(' ').filter(Boolean);
     if (fw.length && aw[aw.length - 1] === fw[0]) return 'the answer repeats the word after the gap';
     if (bw.length && aw[0] === bw[bw.length - 1]) return 'the answer repeats the word before the gap';
+    // V17.29: nor whole phrases ("than the previous one | the previous one")
+    const full = [...bw, ...aw, ...fw];
+    for (let n = 2; n <= 6; n++) for (let i = 0; i + 2 * n <= full.length; i++)
+        if (full.slice(i, i + n).join(' ') === full.slice(i + n, i + 2 * n).join(' ')) return `the completed sentence says "${full.slice(i, i + n).join(' ')}" twice in a row`;
     return null;
 }
+
+/** 🆕 V17.29: extra demands for AI questions, measured on the 167 real ones (about 9 in 10 of those pass). */
+export function checkStrict(d) {
+    const first = clean(d.first).split(' '), aw = clean(d.answer).split(' '), key = clean(d.key);
+    const fresh = aw.filter(w => w !== key && !first.includes(w));
+    if (fresh.length < 2) return `the answer "${d.answer}" is almost all copied from the first sentence: apart from the key word it needs at least two words that are not there`;
+    const text = ` ${first.join(' ')} `;
+    for (let i = 0; i + 3 <= aw.length; i++) if (text.includes(` ${aw.slice(i, i + 3).join(' ')} `)) return `the answer copies "${aw.slice(i, i + 3).join(' ')}" from the first sentence`;
+    if (countWords(d.answer) > 3 && ['than', 'that', 'the', 'and', 'of', 'to', 'is', 'was', 'a'].includes(key)) return `"${d.key}" gives nothing to work with as a key word`;
+    return null;
+}
+/** The whole second sentence, as a reader sees it. */
+export const completed = d => d.second ? String(d.second) : `${d.before || ''} ${d.answer} ${d.after || ''}`.replace(/\s+/g, ' ').replace(/\s+([.,;:!?])/g, '$1').trim();
 
 export function solvePrompt(d, careful = false) {
     return `Solve this Cambridge C1 Advanced key word transformation. Use between three and six words, including the word given, which you must not change.${careful ? '\nWork it out carefully: the second sentence must keep exactly the meaning and tense of the first. Contractions count as two words.' : ''}
@@ -155,6 +179,7 @@ ${d.first}
 ${String(d.key).toUpperCase()}
 ${d.before} ______ ${d.after}
 Intended answer: ${d.answer}${(d.alternatives || []).length ? ` (also: ${d.alternatives.join(' / ')})` : ''}
+The second sentence, completed: "${completed(d)}"
 An independent solver wrote: "${solved || '—'}"
 
 Check, like an examiner would (compare both sentences, cross out what is repeated, identify the word type of the key word and the tenses):
@@ -172,15 +197,16 @@ Reply ONLY with JSON: {"ok": true|false, "problems": ["..."], "add_alternatives"
 }
 
 /** 🆕 V17.24: last, adversarial check — a second examiner looks only for reasons to reject the item. */
-export function verifyPrompt(d) {
+export function verifyPrompt(d, examples = []) {
     return `You are a Cambridge Assessment English item reviewer. This C1 Advanced Reading and Use of English Part 4 item will be used to prepare a real candidate, so a faulty item is worse than no item. Look ONLY for reasons to reject it.
 
 ${d.first}
 ${String(d.key).toUpperCase()}
 ${d.before} ______ ${d.after}
 Accepted answers: ${acceptedAnswers(d).join(' / ')}
+The second sentence, completed: "${completed(d)}"
 
-Reject it if ANY of these is true:
+${examples.length ? `These are real items. The new one must be as good as they are:\n\n${exampleBlock(examples)}\n\n` : ''}Reject it if ANY of these is true:
 - the second sentence changes the facts: a different time, certainty, person or detail, or information lost or added (the official rubric asks for a SIMILAR meaning, so a change of emphasis or formality, as with inversion or cleft sentences, is normal and is NOT a reason to reject);
 - any part of either sentence is unnatural, ungrammatical or not standard British English;
 - there is another correct answer of 3–6 words that is not in the accepted answers;
@@ -189,14 +215,15 @@ Reject it if ANY of these is true:
 - the gap could be completed by copying words from the first sentence with little change.
 
 Reject only for a definite fault that you can name, not for a matter of taste. In each reason quote the exact words at fault (or the exact missing answer).
-Reply ONLY with JSON: {"ok": true|false, "reasons": ["..."]}`;
+First read the completed sentence word by word, then name the expression the item tests, then decide. "quality": 5 = could be printed in a real paper, 4 = good, 3 = weak or too easy, 1–2 = bad.
+Reply ONLY with JSON: {"completed_sentence_is_correct": true|false, "expression_tested": "...", "quality": 1-5, "reasons": ["faults, if any"], "ok": true|false}`;
 }
 
 /** 🆕 V17.27: a faulty draft is corrected with the reviewers' notes instead of being thrown away. */
 export function repairPrompt(d, problems) {
     return `You are a Cambridge English item writer. Reviewers found faults in your draft for C1 Advanced Reading and Use of English Part 4 (key word transformation). Correct the draft so that every fault disappears. Change as little as possible, but rewrite a sentence, or change the key word, if that is what it takes.
 
-${JSON.stringify({ first: d.first, key: d.key, before: d.before || '', after: d.after || '', answer: d.answer, alternatives: d.alternatives || [] })}
+${JSON.stringify({ first: d.first, key: d.key, second: completed(d), answer: d.answer, alternatives: d.alternatives || [] })}
 
 FAULTS:
 ${problems.map(x => `- ${x}`).join('\n')}
@@ -204,35 +231,45 @@ ${problems.map(x => `- ${x}`).join('\n')}
 If a fault says that another answer is possible: add it to "alternatives" if it is truly correct; if it is not, reword the second sentence so that it is clearly excluded.
 RULES: the key word is one word, unchanged in the answer and absent from the first sentence. Every answer has 3–6 words including the key word (contractions count as two). The words next to the gap are not repeated in the answer. Both sentences have a similar meaning, with no information lost or added. The item tests a grammatical change AND a lexical chunk, at C1 level. Natural British English.
 
-Reply ONLY with JSON:
-{"first": "...", "key": "WORD", "before": "...", "after": "...", "answer": "...", "alternatives": ["..."], "parts": ["part 1", "part 2"], "explanation": "what is tested, in one short sentence", "tags": ["one or two of: ${TAGS.join(', ')}"]}`;
+At least two words of the answer, apart from the key word, must be absent from the first sentence. If the idea itself is weak, replace it with a better one.
+
+Reply ONLY with JSON ("second" is the WHOLE sentence, with the answer in it, no gap):
+{"first": "...", "key": "WORD", "second": "...", "answer": "...", "alternatives": ["..."], "parts": ["part 1", "part 2"], "explanation": "the expression and the grammar tested, in one short sentence", "tags": ["one or two of: ${TAGS.join(', ')}"]}`;
 }
 
 const validAnswer = (a, key) => !!a && hasKeyWord(a, key) && countWords(a) >= 3 && countWords(a) <= 6;
 function tidyDraft(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const d = { ...raw, key: String(raw.key || '').normalize('NFKC').replace(/[^A-Za-z]/g, '').toUpperCase() };
+    // V17.29: the AI writes the whole sentence and the code cuts the gap, so nothing can be left over or repeated
+    if (raw.second) {
+        const sec = String(raw.second).replace(/\s+/g, ' ').trim(), ans = String(raw.answer || '').trim();
+        const k = ans ? sec.toLowerCase().indexOf(ans.toLowerCase()) : -1;
+        if (k < 0) return { ...d, answer: '', cut: 'the answer is not inside the second sentence, word for word' };
+        d.before = sec.slice(0, k).trim(); d.answer = sec.slice(k, k + ans.length); d.after = sec.slice(k + ans.length).trim();
+        delete d.second;
+    }
     // an invalid extra answer is dropped; it is no reason to lose the whole question
     d.alternatives = (Array.isArray(raw.alternatives) ? raw.alternatives : []).map(String).filter(a => validAnswer(a, d.key) && !sameAnswer(a, d.answer));
     return d;
 }
 
 /** Every check, in order. { ok, tags } or { ok: false, stage, problems }. */
-export async function examineItem(d, ask, status = () => {}) {
-    const bad = checkItem(d);
+export async function examineItem(d, ask, status = () => {}, examples = []) {
+    const bad = d.cut || checkItem(d) || checkStrict(d);
     if (bad) return { ok: false, stage: 'rules', problems: [bad] };
     status('Checking it has one clear answer…');
-    const solved = String(((await ask(solvePrompt(d))) || {}).answer || '');
-    const solved2 = String(((await ask(solvePrompt(d, true))) || {}).answer || '');
+    const solved = String(((await ask(solvePrompt(d, true))) || {}).answer || '');
     const rev = await ask(reviewPrompt(d, solved)) || {};
     const extra = (Array.isArray(rev.add_alternatives) ? rev.add_alternatives : []).map(String).filter(a => validAnswer(a, d.key));
     if (rev.ok !== true) return { ok: false, stage: 'editor', problems: [...(rev.problems || []).map(String), ...extra.map(a => `"${a}" may also be a correct answer`)] };
     extra.forEach(a => { if (!acceptedAnswers(d).some(x => sameAnswer(x, a))) d.alternatives.push(a); });
-    const missed = [solved, solved2].filter(a => !a || !acceptedAnswers(d).some(x => sameAnswer(x, a)));
+    const missed = [solved].filter(a => !a || !acceptedAnswers(d).some(x => sameAnswer(x, a)));
     if (missed.length) return { ok: false, stage: 'more than one answer', problems: missed.map(a => a ? `A strong candidate answered "${a}", which is not an accepted answer` : 'A strong candidate could not answer it') };
     status('Final check by a second examiner…');
-    const ver = await ask(verifyPrompt(d)) || {};
-    if (ver.ok !== true) return { ok: false, stage: 'final examiner', problems: (ver.reasons || []).map(String) };
+    const ver = await ask(verifyPrompt(d, examples)) || {};
+    if (ver.ok !== true || ver.completed_sentence_is_correct === false || !(Number(ver.quality) >= 4))
+        return { ok: false, stage: 'final examiner', problems: (ver.reasons || []).map(String).concat(Number(ver.quality) < 4 ? [`Quality ${ver.quality}/5: weaker or easier than a real exam question`] : []) };
     return { ok: true, tags: (Array.isArray(rev.tags) && rev.tags.length ? rev.tags : d.tags || []).filter(t => TAGS.includes(t)).slice(0, 2) };
 }
 
@@ -248,7 +285,7 @@ export async function createItem({ ask, examples, focus, avoid = [], existing = 
                 d = tidyDraft(await ask(r ? repairPrompt(d, problems) : generatePrompt(examples(), focus(), avoid)));
                 if (!d) { onReject('rules', ['incomplete item']); break; }
                 if (d.key && d.first && nearDuplicate(d, existing)) { onReject('too close to one you have', []); break; }
-                const res = await examineItem(d, ask, status);
+                const res = await examineItem(d, ask, status, examples().slice(0, 3));
                 if (res.ok) return { d, tags: res.tags };
                 problems = res.problems.length ? res.problems : [`rejected by: ${res.stage}`];
                 onReject(res.stage, problems, d);

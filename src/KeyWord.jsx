@@ -98,8 +98,8 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
     async function buildNew() {
         rejectsRef.current = {}; lastProblemRef.current = '';
         const made = await createItem({
-            ask: aiAsk,
-            examples: () => shuffle(examplesRef.current).slice(0, 4).map(r => r.data),
+            ask: p => aiAsk(p, true, { best: true }), // V17.29: large model only, thinking harder
+            examples: () => shuffle(examplesRef.current).slice(0, 6).map(r => r.data),
             focus: () => presetNew && presetNew.focus ? presetNew.focus : Math.random() < 0.6 ? shuffle(TAGS)[0] : '',
             avoid: rows.map(r => r.data.key), existing: [...allRef.current, ...rows],
             status: setGenStatus, alive: () => aliveRef.current,

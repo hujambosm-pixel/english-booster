@@ -46,8 +46,8 @@ export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose, aiAsk
         if (!aiAsk) return;
         setAiCheck({ busy: true });
         try {
-            const solved = String(((await aiAsk(solvePrompt(data))) || {}).answer || '');
-            const rev = await aiAsk(reviewPrompt(data, solved));
+            const solved = String(((await aiAsk(solvePrompt(data, true), true, { best: true })) || {}).answer || '');
+            const rev = await aiAsk(reviewPrompt(data, solved), true, { best: true });
             const other = solved && !acceptedAnswers(data).some(x => sameAnswer(x, solved)) ? solved : '';
             setAiCheck({ ok: !!(rev && rev.ok) && !other, problems: [...((rev && rev.problems) || []), ...(other ? [`A solver answered "${other}": add it to "Also accepted" if it is correct.`] : [])], add: (rev && rev.add_alternatives) || [] });
         } catch (e) { setAiCheck({ ok: false, problems: ['The AI check could not run: ' + (e.message || e)] }); }
