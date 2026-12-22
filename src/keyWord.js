@@ -181,15 +181,87 @@ ${d.before} ______ ${d.after}
 Accepted answers: ${acceptedAnswers(d).join(' / ')}
 
 Reject it if ANY of these is true:
-- the two sentences do not mean exactly the same (any change of tense, time, certainty, emphasis or detail);
+- the second sentence changes the facts: a different time, certainty, person or detail, or information lost or added (the official rubric asks for a SIMILAR meaning, so a change of emphasis or formality, as with inversion or cleft sentences, is normal and is NOT a reason to reject);
 - any part of either sentence is unnatural, ungrammatical or not standard British English;
 - there is another correct answer of 3–6 words that is not in the accepted answers;
 - an accepted answer is wrong, or the key word is changed;
 - it is not the kind of transformation Cambridge uses at C1 (a typical item changes the structure AND needs a fixed expression, phrasal verb, collocation or grammar pattern);
 - the gap could be completed by copying words from the first sentence with little change.
 
+Reject only for a definite fault that you can name, not for a matter of taste. In each reason quote the exact words at fault (or the exact missing answer).
 Reply ONLY with JSON: {"ok": true|false, "reasons": ["..."]}`;
 }
+
+/** 🆕 V17.27: a faulty draft is corrected with the reviewers' notes instead of being thrown away. */
+export function repairPrompt(d, problems) {
+    return `You are a Cambridge English item writer. Reviewers found faults in your draft for C1 Advanced Reading and Use of English Part 4 (key word transformation). Correct the draft so that every fault disappears. Change as little as possible, but rewrite a sentence, or change the key word, if that is what it takes.
+
+${JSON.stringify({ first: d.first, key: d.key, before: d.before || '', after: d.after || '', answer: d.answer, alternatives: d.alternatives || [] })}
+
+FAULTS:
+${problems.map(x => `- ${x}`).join('\n')}
+
+If a fault says that another answer is possible: add it to "alternatives" if it is truly correct; if it is not, reword the second sentence so that it is clearly excluded.
+RULES: the key word is one word, unchanged in the answer and absent from the first sentence. Every answer has 3–6 words including the key word (contractions count as two). The words next to the gap are not repeated in the answer. Both sentences have a similar meaning, with no information lost or added. The item tests a grammatical change AND a lexical chunk, at C1 level. Natural British English.
+
+Reply ONLY with JSON:
+{"first": "...", "key": "WORD", "before": "...", "after": "...", "answer": "...", "alternatives": ["..."], "parts": ["part 1", "part 2"], "explanation": "what is tested, in one short sentence", "tags": ["one or two of: ${TAGS.join(', ')}"]}`;
+}
+
+const validAnswer = (a, key) => !!a && hasKeyWord(a, key) && countWords(a) >= 3 && countWords(a) <= 6;
+function tidyDraft(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const d = { ...raw, key: String(raw.key || '').normalize('NFKC').replace(/[^A-Za-z]/g, '').toUpperCase() };
+    // an invalid extra answer is dropped; it is no reason to lose the whole question
+    d.alternatives = (Array.isArray(raw.alternatives) ? raw.alternatives : []).map(String).filter(a => validAnswer(a, d.key) && !sameAnswer(a, d.answer));
+    return d;
+}
+
+/** Every check, in order. { ok, tags } or { ok: false, stage, problems }. */
+export async function examineItem(d, ask, status = () => {}) {
+    const bad = checkItem(d);
+    if (bad) return { ok: false, stage: 'rules', problems: [bad] };
+    status('Checking it has one clear answer…');
+    const solved = String(((await ask(solvePrompt(d))) || {}).answer || '');
+    const solved2 = String(((await ask(solvePrompt(d, true))) || {}).answer || '');
+    const rev = await ask(reviewPrompt(d, solved)) || {};
+    const extra = (Array.isArray(rev.add_alternatives) ? rev.add_alternatives : []).map(String).filter(a => validAnswer(a, d.key));
+    if (rev.ok !== true) return { ok: false, stage: 'editor', problems: [...(rev.problems || []).map(String), ...extra.map(a => `"${a}" may also be a correct answer`)] };
+    extra.forEach(a => { if (!acceptedAnswers(d).some(x => sameAnswer(x, a))) d.alternatives.push(a); });
+    const missed = [solved, solved2].filter(a => !a || !acceptedAnswers(d).some(x => sameAnswer(x, a)));
+    if (missed.length) return { ok: false, stage: 'more than one answer', problems: missed.map(a => a ? `A strong candidate answered "${a}", which is not an accepted answer` : 'A strong candidate could not answer it') };
+    status('Final check by a second examiner…');
+    const ver = await ask(verifyPrompt(d)) || {};
+    if (ver.ok !== true) return { ok: false, stage: 'final examiner', problems: (ver.reasons || []).map(String) };
+    return { ok: true, tags: (Array.isArray(rev.tags) && rev.tags.length ? rev.tags : d.tags || []).filter(t => TAGS.includes(t)).slice(0, 2) };
+}
+
+/** Write one question: up to `drafts` ideas, each corrected up to `repairs` times. A corrected draft passes ALL the checks again. */
+export async function createItem({ ask, examples, focus, avoid = [], existing = [], status = () => {}, onReject = () => {}, alive = () => true, drafts = 3, repairs = 2 }) {
+    let failures = 0;
+    for (let n = 0; n < drafts; n++) {
+        let d = null, problems = null;
+        for (let r = 0; r <= repairs; r++) {
+            if (!alive()) return null;
+            try {
+                status(r ? `Correcting it with the reviewers' notes (${r}/${repairs})…` : n ? `Trying a new idea (${n + 1}/${drafts})…` : 'Writing a question…');
+                d = tidyDraft(await ask(r ? repairPrompt(d, problems) : generatePrompt(examples(), focus(), avoid)));
+                if (!d) { onReject('rules', ['incomplete item']); break; }
+                if (d.key && d.first && nearDuplicate(d, existing)) { onReject('too close to one you have', []); break; }
+                const res = await examineItem(d, ask, status);
+                if (res.ok) return { d, tags: res.tags };
+                problems = res.problems.length ? res.problems : [`rejected by: ${res.stage}`];
+                onReject(res.stage, problems, d);
+            } catch (e) {
+                onReject('AI not answering', [String((e && e.message) || e)]);
+                if (++failures >= 2) return null; // the AI is down or out of quota: don't keep waiting
+                break;
+            }
+        }
+    }
+    return null;
+}
+
 /** Too close to a question already in the bank? (same key word and most of the first sentence) */
 export function nearDuplicate(d, rows) {
     const w = s => new Set(clean(s).split(' ').filter(x => x.length > 2));

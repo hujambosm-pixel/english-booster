@@ -1,7 +1,6 @@
 // 🆕 V17.04 → V17.05: 🔑 Key Word — C1 Advanced Use of English Part 4, from the C1 bank (Cambridge only)
 import React, { useState, useEffect, useRef } from 'react';
-import { RUBRIC, FIRST_NUMBER, ITEMS, generatePrompt, checkItem, solvePrompt, reviewPrompt, verifyPrompt, nearDuplicate, sameAnswer, acceptedAnswers, countWords, hasKeyWord,
-    markByRules, markPrompt, cleanMark, itemAfterResult, whenText, TAGS, keyHalves } from './keyWord.js';
+import { RUBRIC, FIRST_NUMBER, ITEMS, markByRules, markPrompt, cleanMark, itemAfterResult, whenText, TAGS, keyHalves, createItem } from './keyWord.js';
 import { C1ItemEditor } from './C1Bank.jsx';
 import { tone, confetti } from './fx.js';
 const PASS = 0.65; // C1 pass mark is around 60–65 %
@@ -9,7 +8,7 @@ const PASS = 0.65; // C1 pass mark is around 60–65 %
 const MODES = [
     { key: 'review', icon: '🔁', label: 'Review', desc: 'Questions that are due again (the ones you failed come back sooner).' },
     { key: 'bank', icon: '📘', label: 'Bank', desc: 'Questions from your documents. Ones you haven\'t done come first.' },
-    { key: 'saved', icon: '⭐', label: 'Saved', desc: 'Only the questions you starred.' },
+    { key: 'saved', icon: '⭐', label: 'Favourites', desc: 'Only your favourite questions.' },
     { key: 'new', icon: '✨', label: 'New', desc: 'New questions written by the AI, modelled on real ones and checked strictly. They are added to the bank.' }
 ];
 const shuffle = a => { const b = [...a]; for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; } return b; };
@@ -20,6 +19,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
     const [newN, setNewN] = useState(presetNew ? 1 : ITEMS);
     const NEW_N = newN;
     const rejectsRef = useRef({});
+    const lastProblemRef = useRef('');
     const [mode, setMode] = useState(null);
     const [counts, setCounts] = useState(null);
     const [rows, setRows] = useState([]);          // c1_items rows for this session
@@ -58,7 +58,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
         if (!list.length) setErr('No questions to practise with these filters.');
         setRows(list); setTotal(list.length);
     }
-    useEffect(() => { if (mode === 'new') fillNew(); }, [mode, idx, rows.length, newN]);
+    useEffect(() => { if (mode === 'new') fillNew(); }, [mode, idx, rows.length, newN, noMore]);
     useEffect(() => { if (rows[idx] && !result) setTimeout(() => inputRef.current && inputRef.current.focus(), 50); }, [idx, rows.length, result]);
 
     const base = () => supabase.from('c1_items').select('*').eq('part', 4).is('deleted_at', null);
@@ -90,49 +90,27 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
         if (m === 'bank') { const min = list.length ? list[0].attempts : 0; list = [...shuffle(list.filter(r => r.attempts === min)), ...shuffle(list.filter(r => r.attempts !== min))]; }
         if (m === 'saved') list = shuffle(list);
         list = list.slice(0, ITEMS);
-        if (!list.length) setErr(m === 'review' ? 'Nothing to review today. Try 📘 Bank or ✨ New.' : m === 'saved' ? 'You haven\'t starred any question yet. Use ⭐ after answering one.' : 'The bank is empty. Import your questions from the 🎓 C1 Bank view.');
+        if (!list.length) setErr(m === 'review' ? 'Nothing to review today. Try 📘 Bank or ✨ New.' : m === 'saved' ? 'You have no favourite questions yet. Tap ☆ after answering one.' : 'There are no questions yet. Add one with + in 🎓 C1 Exam.');
         setRows(list); setTotal(list.length);
     }
 
-    // ✨ New: write, check, solve blind and review each question before showing it
+    // ✨ New: write, check, solve blind and review each question before showing it (V17.27: faults are corrected, see createItem)
     async function buildNew() {
-        rejectsRef.current = {};
-        const ex = examplesRef.current;
-        const avoid = rows.map(r => r.data.key);
-        for (let tryNo = 0; tryNo < 8; tryNo++) {
-            if (!aliveRef.current) return null;
-            try {
-                setGenStatus(tryNo ? `Rejected a question that wasn't exam standard — writing another (${tryNo + 1}/8)…` : 'Writing a question…');
-                const examples = shuffle(ex).slice(0, 4).map(r => r.data);
-                const focus = presetNew && presetNew.focus ? presetNew.focus : Math.random() < 0.6 ? shuffle(TAGS)[0] : '';
-                const d = await aiAsk(generatePrompt(examples, focus, avoid));
-                if (!d) continue;
-                d.key = String(d.key || '').normalize('NFKC').replace(/[^A-Za-z]/g, '').toUpperCase();
-                d.alternatives = (d.alternatives || []).filter(a => a && !sameAnswer(a, d.answer));
-                const bad = checkItem(d);
-                if (bad) { reject('rules'); console.log('[Key Word] rejected by the rules:', bad, d); continue; }
-                if (nearDuplicate(d, [...allRef.current, ...rows])) { reject('too close to one you have'); console.log('[Key Word] too close to a question already in the bank', d); continue; }
-                setGenStatus('Checking it has one clear answer…');
-                const solved = String(((await aiAsk(solvePrompt(d))) || {}).answer || '');
-                // V17.24: a second blind solve — both solvers must land on an accepted answer
-                const solved2 = String(((await aiAsk(solvePrompt(d, true))) || {}).answer || '');
-                const rev = await aiAsk(reviewPrompt(d, solved));
-                if (!rev || rev.ok !== true) { reject('editor'); console.log('[Key Word] rejected by the editor:', rev && rev.problems, d); continue; }
-                const extra = (rev.add_alternatives || []).filter(a => a && hasKeyWord(a, d.key) && countWords(a) >= 3 && countWords(a) <= 6 && !acceptedAnswers(d).some(x => sameAnswer(x, a)));
-                d.alternatives = [...d.alternatives, ...extra];
-                if (solved && !acceptedAnswers(d).some(x => sameAnswer(x, solved))) { reject('more than one answer'); console.log('[Key Word] the solver found another answer the editor did not accept:', solved, d); continue; }
-                if (!solved || !solved2 || !acceptedAnswers(d).some(x => sameAnswer(x, solved2))) { reject('solvers disagreed'); console.log('[Key Word] the second solver did not reach an accepted answer:', solved2, d); continue; }
-                setGenStatus('Final check by a second examiner…');
-                const ver = await aiAsk(verifyPrompt(d));
-                if (!ver || ver.ok !== true) { reject('final examiner'); console.log('[Key Word] rejected by the final check:', ver && ver.reasons, d); continue; }
-                const tags = (Array.isArray(rev.tags) && rev.tags.length ? rev.tags : Array.isArray(d.tags) ? d.tags : []).filter(t => TAGS.includes(t)).slice(0, 2);
-                if (!Array.isArray(d.parts) || d.parts.length !== 2) d.parts = keyHalves(d);
-                const { data: row, error } = await supabase.from('c1_items').insert({ part: 4, source: 'ai', data: { first: d.first, key: d.key, before: d.before || '', after: d.after || '', answer: d.answer, alternatives: d.alternatives, parts: d.parts, explanation: d.explanation || '' }, tags }).select().single();
-                if (error) throw error;
-                return row;
-            } catch (e) { reject('AI not answering: ' + String((e && e.message) || e).slice(0, 80)); console.warn('[Key Word] generation failed', e); }
-        }
-        return null;
+        rejectsRef.current = {}; lastProblemRef.current = '';
+        const made = await createItem({
+            ask: aiAsk,
+            examples: () => shuffle(examplesRef.current).slice(0, 4).map(r => r.data),
+            focus: () => presetNew && presetNew.focus ? presetNew.focus : Math.random() < 0.6 ? shuffle(TAGS)[0] : '',
+            avoid: rows.map(r => r.data.key), existing: [...allRef.current, ...rows],
+            status: setGenStatus, alive: () => aliveRef.current,
+            onReject: (stage, problems, item) => { reject(stage); if (problems[0]) lastProblemRef.current = problems[0]; console.log('[Key Word] rejected:', stage, problems, item); }
+        });
+        if (!made) return null;
+        const { d, tags } = made;
+        if (!Array.isArray(d.parts) || d.parts.length !== 2) d.parts = keyHalves(d);
+        const { data: row, error } = await supabase.from('c1_items').insert({ part: 4, source: 'ai', data: { first: d.first, key: d.key, before: d.before || '', after: d.after || '', answer: d.answer, alternatives: d.alternatives, parts: d.parts, explanation: d.explanation || '' }, tags }).select().single();
+        if (error) { reject('could not be saved'); lastProblemRef.current = error.message; return null; }
+        return row;
     }
     function reject(why) { rejectsRef.current[why] = (rejectsRef.current[why] || 0) + 1; }
     async function fillNew() {
@@ -143,7 +121,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
         if (!aliveRef.current) return;
         setGenStatus('');
         if (row) setRows(prev => prev.length < NEW_N ? [...prev, row] : prev);
-        else { setNoMore(true); setTotal(t => Math.min(t, rows.length)); if (!rows.length || presetNew) setErr(`No question passed every check this time (8 tries). Rejected by: ${Object.entries(rejectsRef.current).map(([k, n]) => `${k} ×${n}`).join(' · ') || '—'}. Try again, or choose 🎲 Mixed if a structure was chosen.`); }
+        else { setNoMore(true); setTotal(t => Math.min(t, rows.length)); if (!rows.length || presetNew) setErr(`No question passed every check this time. Stopped by: ${Object.entries(rejectsRef.current).map(([k, n]) => `${k} ×${n}`).join(' · ') || '—'}.${lastProblemRef.current ? ` Last reason: ${lastProblemRef.current.slice(0, 220)}` : ''}`); }
     }
 
     const cur = rows[idx];
@@ -262,7 +240,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
             {header}
             {!cur ? (
                 <div className="p-8 rounded-3xl bg-slate-900 border border-white/10 text-center text-slate-300">
-                    {err ? <><p className="text-orange-300">{err}</p><button onClick={() => (presetNew ? onClose() : setMode(null))} className="mt-4 px-6 py-3 rounded-xl bg-slate-700 text-white font-bold">← Back</button></>
+                    {err ? <><p className="text-orange-300">{err}</p>{mode === 'new' && noMore && <button onClick={() => { setErr(''); setNoMore(false); }} className="mt-4 mr-2 px-6 py-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-bold">↻ Try again</button>}<button onClick={() => (presetNew ? onClose() : setMode(null))} className="mt-4 px-6 py-3 rounded-xl bg-slate-700 text-white font-bold">← Back</button></>
                         : <span className="animate-pulse">{genStatus || 'Loading…'}</span>}
                 </div>
             ) : (
@@ -328,7 +306,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
                             )}
                             {cur.source === 'ai' && (d.approved || approved[cur.id]) && <div className="text-xs text-purple-200">✨✓ You approved this question.</div>}
                             <div className="flex gap-2">
-                                <button onClick={toggleSave} className={`flex-1 py-3 rounded-xl font-black text-sm ${cur.saved ? 'bg-yellow-500 text-slate-900' : 'bg-slate-700 hover:bg-slate-600 text-white'}`}>{cur.saved ? '⭐ Saved' : '☆ Save'}</button>
+                                <button onClick={toggleSave} className={`flex-1 py-3 rounded-xl font-black text-sm ${cur.saved ? 'bg-yellow-500 text-slate-900' : 'bg-slate-700 hover:bg-slate-600 text-white'}`}>{cur.saved ? '⭐ Favourite' : '☆ Add to favourites'}</button>
                                 {!cur.deleted_at ? <button onClick={() => setEditing(true)} title="Edit this question (delete is inside)" className="px-4 py-3 rounded-xl font-bold text-sm bg-slate-800 hover:bg-slate-700 text-slate-200">✏️ Edit</button>
                                     : <span className="px-4 py-3 text-sm text-slate-400">Deleted</span>}
                             </div>
@@ -338,7 +316,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
                             )}
                             <button autoFocus onClick={next} disabled={mode === 'new' && idx < lastIndex && !rows[idx + 1] && !noMore}
                                 className="w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-lg disabled:opacity-60">
-                                {idx >= lastIndex ? (presetNew ? (scores.length > 1 ? 'Done — see score ▶' : 'Done ▶') : 'See score ▶') : rows[idx + 1] ? 'Next ▶' : (genStatus || 'Preparing next…')}
+                                {idx >= lastIndex ? (scores.length > 1 ? 'See score ▶' : 'Done ▶') : rows[idx + 1] ? 'Next ▶' : (genStatus || 'Preparing next…')}
                             </button>
                         </div>
                     )}
