@@ -47,7 +47,6 @@ export const INVERSION_GUIDE = `INVERSION (C1): auxiliary/modal before the subje
 - Typical errors: after do/does/did the verb is in the base form (Little did he know, NOT knew); in "Not only… but also" and "Only after…" invert only the clause that needs it.
 - Inversion replaces "if": "If the gym hadn't put up…" and "Had the gym not put up…" are both correct, but never mix them ("If the gym hadn't I put up" is wrong). The subject of the inverted clause is the subject of the original clause.`;
 
-export const TAGS = ['inversion', 'passive', 'reported speech', 'conditional', 'modal', 'comparison', 'phrasal verb', 'idiom', 'collocation', 'gerund/infinitive', 'cleft sentence', 'word form', 'tense'];
 
 function clean(text) {
     return String(text || '').toLowerCase()
@@ -148,9 +147,7 @@ Check, like an examiner would (compare both sentences, cross out what is repeate
 6. If it uses inversion, is it exactly right?
 ${INVERSION_GUIDE}
 
-Also give the correct tags: what the item really tests, one or two of: ${TAGS.join(', ')}.
-
-Reply ONLY with JSON: {"ok": true|false, "problems": ["..."], "add_alternatives": ["other correct answers to accept, if any"], "tags": ["..."]}`;
+Reply ONLY with JSON: {"ok": true|false, "problems": ["..."], "add_alternatives": ["other correct answers to accept, if any"]}`;
 }
 
 // ---------------------------------------------------------------------------

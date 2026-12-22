@@ -1,7 +1,7 @@
 // 🆕 V17.05: 🎓 C1 Exam (was "C1 Bank") — Cambridge questions, separate from the personal vocabulary list
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { C1_PARTS, C1_SQL, whenText, checkItem, TAGS, solvePrompt, reviewPrompt, sameAnswer, acceptedAnswers } from './keyWord.js';
+import { C1_PARTS, C1_SQL, whenText, checkItem, solvePrompt, reviewPrompt, sameAnswer, acceptedAnswers } from './keyWord.js';
 
 
 /** Rows to insert from an import file: { items: [...] }, an array, or a full app backup. */
@@ -24,7 +24,6 @@ export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose, aiAsk
         first: d0.first || '', key: d0.key || '', before: d0.before || '', answer: d0.answer || '', after: d0.after || '',
         alternatives: (d0.alternatives || []).join('\n'), key_answer: d0.key_answer || '', explanation: d0.explanation || ''
     });
-    const [tags, setTags] = useState(row.tags || []);
     const [saving, setSaving] = useState(false);
     const set = k => e => setF(prev => ({ ...prev, [k]: e.target.value }));
     const data = { ...d0, ...f, key: f.key.trim().toUpperCase(), alternatives: f.alternatives.split('\n').map(x => x.trim()).filter(Boolean) };
@@ -32,15 +31,15 @@ export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose, aiAsk
     async function save() {
         setSaving(true);
         if (isNew) {
-            const { data: saved, error } = await supabase.from('c1_items').insert({ part: row.part || 4, source: 'manual', data, tags }).select().single();
+            const { data: saved, error } = await supabase.from('c1_items').insert({ part: row.part || 4, source: 'manual', data }).select().single();
             setSaving(false);
             if (error) { alert('❌ ' + error.message); return; }
             onSaved(saved); return;
         }
-        const { error } = await supabase.from('c1_items').update({ data, tags }).eq('id', row.id);
+        const { error } = await supabase.from('c1_items').update({ data }).eq('id', row.id);
         setSaving(false);
         if (error) { alert('❌ ' + error.message); return; }
-        onSaved({ ...row, data, tags });
+        onSaved({ ...row, data });
     }
     async function checkWithAI() {
         if (!aiAsk) return;
@@ -97,15 +96,6 @@ export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose, aiAsk
                 {field('Also accepted', 'alternatives', 3, 'one per line')}
                 {field('Answer key as printed', 'key_answer', 1, 'optional')}
                 {field('Explanation', 'explanation', 3)}
-                <div>
-                    <span className="text-[11px] uppercase font-black text-slate-400 tracking-widest">Structure</span>
-                    <div className="flex flex-wrap gap-1.5 mt-1">
-                        {TAGS.map(t => (
-                            <button key={t} type="button" onClick={() => setTags(v => v.includes(t) ? v.filter(x => x !== t) : [...v, t])}
-                                className={`px-2 py-1 rounded-lg text-xs font-bold ${tags.includes(t) ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{t}</button>
-                        ))}
-                    </div>
-                </div>
                 </div>
                 </div>
                 <div className="px-5 sm:px-6 py-3 border-t border-white/10">
@@ -149,7 +139,7 @@ export function c1Status(r) {
 }
 const STATUS = { new: ['🆕 Not done', 'text-slate-200'], due: ['🔁 Due today', 'text-orange-300'], learning: ['📈 Learning', 'text-sky-300'], learnt: ['✅ Learnt', 'text-green-300'] };
 const marksCls = v => v === 2 ? 'text-green-300' : v === 1 ? 'text-yellow-300' : 'text-red-300';
-const FILTERS0 = { search: '', fav: false, status: '', tag: '', sort: 'ref' };
+const FILTERS0 = { search: '', fav: false, status: '', sort: 'ref' };
 
 // 🆕 V17.20: 🎓 C1 Exam — the list as a table (filters, counter, 🧹, ⭐, ▶ practise the filtered questions)
 function CountReport({ value, onChange }) { useEffect(() => { onChange && onChange(value); }, [value]); return null; }
@@ -168,7 +158,7 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, a
     useEffect(() => { onPart && onPart(part); }, [part]);
     // "+ → ✍️ Write it myself" from the header opens an empty editor for the active part
     const addSeen = React.useRef(addRequest); // only a NEW click opens the form (not a remount)
-    useEffect(() => { if (addRequest && addRequest !== addSeen.current) { addSeen.current = addRequest; setEditing({ part, data: {}, tags: [] }); } }, [addRequest]);
+    useEffect(() => { if (addRequest && addRequest !== addSeen.current) { addSeen.current = addRequest; setEditing({ part, data: {} }); } }, [addRequest]);
     async function load() {
         setAll(null);
         const out = [];
@@ -198,12 +188,11 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, a
 
     const partInfo = C1_PARTS.find(p => p.part === part);
     const rows = all || [];
-    const tags = [...new Set(rows.flatMap(r => r.tags || []))].sort();
     const q = f.search.trim().toLowerCase();
     let list = rows.filter(r => {
         const d = r.data || {};
         return (!q || `${d.first} ${d.key} ${d.before} ${d.after}`.toLowerCase().includes(q)) && (!f.fav || r.saved)
-            && (!f.status || c1Status(r) === f.status) && (!f.tag || (r.tags || []).includes(f.tag));
+            && (!f.status || c1Status(r) === f.status);
     });
     if (f.sort === 'worst') list = [...list].sort((a, b) => (a.attempts ? a.best_marks ?? 0 : 9) - (b.attempts ? b.best_marks ?? 0 : 9));
     else if (f.sort === 'tries') list = [...list].sort((a, b) => (b.attempts || 0) - (a.attempts || 0));
@@ -250,7 +239,6 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, a
                         <input value={f.search} onChange={e => set('search', e.target.value)} placeholder="Search a sentence or key word…" className="p-2 rounded-xl text-sm flex-1 min-w-[160px]" />
                         <button onClick={() => set('fav', !f.fav)} title="Favourites only" className={`p-2 px-3 rounded-xl text-base ${f.fav ? 'bg-yellow-500/20 border border-yellow-400/60' : 'bg-slate-800 border border-white/10'}`}>{f.fav ? '⭐' : '☆'}</button>
                         <select value={f.status} onChange={e => set('status', e.target.value)} className={sel}><option value="">All statuses</option>{Object.entries(STATUS).map(([k, v]) => <option key={k} value={k}>{v[0]}</option>)}</select>
-                        <select value={f.tag} onChange={e => set('tag', e.target.value)} className={sel}><option value="">All structures</option>{tags.map(t => <option key={t} value={t}>{t}</option>)}</select>
                         <select value={f.sort} onChange={e => set('sort', e.target.value)} className={sel}><option value="ref">Sort: test order</option><option value="due">Sort: next review</option><option value="worst">Sort: lowest best score</option><option value="tries">Sort: most attempts</option></select>
                         <button onClick={() => onPractise(list.map(r => r.id))} disabled={!list.length} className="p-2 px-4 rounded-xl text-xs font-black uppercase bg-orange-600 hover:bg-orange-500 text-white disabled:opacity-40">▶ Practise {list.length}</button>
                     </div>
@@ -262,20 +250,19 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, a
                     {/* desktop: table */}
                     <table className="hidden md:table w-full text-sm">
                         <thead className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-md"><tr className="text-[10px] uppercase tracking-widest text-slate-500 text-left border-b border-white/10">
-                            <th className="p-2 w-8">⭐</th><th className="p-2">Question</th><th className="p-2">Structure</th><th className="p-2">Tries</th><th className="p-2">Last</th><th className="p-2">Best</th><th className="p-2">Status</th><th className="p-2"></th>
+                            <th className="p-2 w-8">⭐</th><th className="p-2">Question</th><th className="p-2">Tries</th><th className="p-2">Last</th><th className="p-2">Best</th><th className="p-2">Status</th><th className="p-2"></th>
                         </tr></thead>
                         <tbody>{list.map(r => { const d = r.data || {}; return (
                             <React.Fragment key={r.id}>
                                 <tr onClick={() => toggle(r.id)} className="border-b border-white/5 hover:bg-slate-900/60 cursor-pointer align-top">
                                     <td className="p-2">{star(r)}</td>
                                     <td className="p-2"><div className="text-white">{d.first}</div>{keyLine(d)}</td>
-                                    <td className="p-2">{(r.tags || []).map(t => <span key={t} className="inline-block whitespace-nowrap px-2 py-0.5 mr-1 mb-1 rounded-full bg-slate-800 text-slate-300 text-[11px] font-bold">{t}</span>)}</td>
                                     <td className="p-2 text-slate-300">{r.attempts || <span className="text-slate-600">0</span>}</td>
                                     <td className="p-2">{mk(r, 'last_marks')}</td><td className="p-2">{mk(r, 'best_marks')}</td>
                                     <td className="p-2">{statusCell(r)}</td>
                                     <td className="p-2">{actions(r)}</td>
                                 </tr>
-                                {open === r.id && <tr><td colSpan={8} className="p-2">{detail(r)}</td></tr>}
+                                {open === r.id && <tr><td colSpan={7} className="p-2">{detail(r)}</td></tr>}
                             </React.Fragment>); })}</tbody>
                     </table>
                     {/* mobile: cards */}
@@ -283,7 +270,7 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, a
                         <div key={r.id} onClick={() => toggle(r.id)} className="p-3 rounded-xl bg-slate-900/60 border border-white/10">
                             <div className="flex items-center justify-between gap-2"><span className="flex items-center gap-2">{star(r)}</span>{statusCell(r)}</div>
                             <div className="text-white text-sm mt-1.5">{d.first}</div>{keyLine(d)}
-                            <div className="flex items-center justify-between mt-1.5"><span className="text-[11px] text-slate-400">{(r.tags || []).join(' · ')}{r.attempts ? ` · last ${r.last_marks}/2 · best ${r.best_marks}/2` : ''}</span>{actions(r)}</div>
+                            <div className="flex items-center justify-between mt-1.5"><span className="text-[11px] text-slate-400">{r.attempts ? `last ${r.last_marks}/2 · best ${r.best_marks}/2` : ''}</span>{actions(r)}</div>
                             {open === r.id && <div className="mt-2">{detail(r)}</div>}
                         </div>); })}</div>
                     {all !== null && !list.length && <div className="p-6 text-center text-slate-400 text-sm">{rows.length ? 'No questions match these filters.' : 'No questions yet. Add one with the + at the top.'}</div>}
