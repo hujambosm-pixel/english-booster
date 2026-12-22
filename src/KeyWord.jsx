@@ -1,25 +1,19 @@
 // 🆕 V17.04 → V17.05: 🔑 Key Word — C1 Advanced Use of English Part 4, from the C1 bank (Cambridge only)
 import React, { useState, useEffect, useRef } from 'react';
-import { RUBRIC, FIRST_NUMBER, ITEMS, markByRules, markPrompt, cleanMark, itemAfterResult, whenText, TAGS, keyHalves, createItem } from './keyWord.js';
+import { RUBRIC, FIRST_NUMBER, ITEMS, markByRules, markPrompt, cleanMark, itemAfterResult, whenText, keyHalves } from './keyWord.js';
 import { C1ItemEditor } from './C1Bank.jsx';
 import { tone, confetti } from './fx.js';
 const PASS = 0.65; // C1 pass mark is around 60–65 %
 
 const MODES = [
     { key: 'review', icon: '🔁', label: 'Review', desc: 'Questions that are due again (the ones you failed come back sooner).' },
-    { key: 'bank', icon: '📘', label: 'Bank', desc: 'Questions from your documents. Ones you haven\'t done come first.' },
-    { key: 'saved', icon: '⭐', label: 'Favourites', desc: 'Only your favourite questions.' },
-    { key: 'new', icon: '✨', label: 'New', desc: 'New questions written by the AI, modelled on real ones and checked strictly. They are added to the bank.' }
+    { key: 'bank', icon: '📘', label: 'Bank', desc: 'All your questions. Ones you haven\'t done come first.' },
+    { key: 'saved', icon: '⭐', label: 'Favourites', desc: 'Only your favourite questions.' }
 ];
 const shuffle = a => { const b = [...a]; for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; } return b; };
 const endOfToday = () => { const d = new Date(); d.setHours(23, 59, 59, 999); return d.toISOString(); };
 
-export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, presetNew = null }) {
-    // 🆕 V17.26: "+ → ✨ Create with AI" makes ONE question at a time ("✨ Create another" after answering it)
-    const [newN, setNewN] = useState(presetNew ? 1 : ITEMS);
-    const NEW_N = newN;
-    const rejectsRef = useRef({});
-    const lastProblemRef = useRef('');
+export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) {
     const [mode, setMode] = useState(null);
     const [counts, setCounts] = useState(null);
     const [rows, setRows] = useState([]);          // c1_items rows for this session
@@ -30,23 +24,17 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
     const [result, setResult] = useState(null);
     const [scores, setScores] = useState([]);
     const [finished, setFinished] = useState(false);
-    const [genStatus, setGenStatus] = useState('');
-    const [noMore, setNoMore] = useState(false);
     const [err, setErr] = useState('');
     const [editing, setEditing] = useState(false); // V17.06
     const [fx, setFx] = useState('');               // V17.06: good | half | bad (card animation)
-    const examplesRef = useRef([]);
-    const buildingRef = useRef(false);
     const aliveRef = useRef(true);
     const inputRef = useRef(null);
 
     const [showRubric, setShowRubric] = useState(false);
-    const [approved, setApproved] = useState({});
-    const allRef = useRef([]);
-    useEffect(() => { aliveRef.current = true; loadCounts(); if (presetIds && presetIds.length) startList(presetIds); else if (presetNew) start('new'); return () => { aliveRef.current = false; }; }, []);
+    useEffect(() => { aliveRef.current = true; loadCounts(); if (presetIds && presetIds.length) startList(presetIds); return () => { aliveRef.current = false; }; }, []);
     // 🆕 V17.20: ▶ Practise from the C1 Exam list = exactly the questions you filtered (or the one you picked)
     async function startList(ids) {
-        setMode('list'); setErr(''); setIdx(0); setScores([]); setFinished(false); setResult(null); setAnswer(''); setNoMore(false);
+        setMode('list'); setErr(''); setIdx(0); setScores([]); setFinished(false); setResult(null); setAnswer('');
         const list = [];
         for (let i = 0; i < ids.length; i += 100) {
             const { data, error } = await base().in('id', ids.slice(i, i + 100));
@@ -58,7 +46,6 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
         if (!list.length) setErr('No questions to practise with these filters.');
         setRows(list); setTotal(list.length);
     }
-    useEffect(() => { if (mode === 'new') fillNew(); }, [mode, idx, rows.length, newN, noMore]);
     useEffect(() => { if (rows[idx] && !result) setTimeout(() => inputRef.current && inputRef.current.focus(), 50); }, [idx, rows.length, result]);
 
     const base = () => supabase.from('c1_items').select('*').eq('part', 4).is('deleted_at', null);
@@ -66,68 +53,31 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
         const head = q => q.then(r => r.count || 0);
         const c = sel => supabase.from('c1_items').select('id', { count: 'exact', head: true }).eq('part', 4).is('deleted_at', null);
         const [due, bank, fresh, saved] = await Promise.all([
-            head(c().lte('due', endOfToday())), head(c().neq('source', 'ai')), head(c().neq('source', 'ai').eq('attempts', 0)), head(c().eq('saved', true))
+            head(c().lte('due', endOfToday())), head(c()), head(c().eq('attempts', 0)), head(c().eq('saved', true))
         ]);
         if (aliveRef.current) setCounts({ review: due, bank, fresh, saved });
     }
 
     async function start(m) {
-        setMode(m); setErr(''); setIdx(0); setScores([]); setFinished(false); setResult(null); setAnswer(''); setNoMore(false);
-        if (m === 'new') {
-            const { data } = await base().limit(1000);
-            examplesRef.current = (data || []).filter(r => r.source !== 'ai' || (r.data && r.data.approved));
-            allRef.current = data || [];
-            setRows([]); setTotal(NEW_N);
-            return;
-        }
+        setMode(m); setErr(''); setIdx(0); setScores([]); setFinished(false); setResult(null); setAnswer('');
         let q = base();
         if (m === 'review') q = q.lte('due', endOfToday()).order('due', { ascending: true }).limit(ITEMS);
         else if (m === 'saved') q = q.eq('saved', true).order('last_practised', { ascending: true, nullsFirst: true }).limit(40);
-        else q = q.neq('source', 'ai').order('attempts', { ascending: true }).limit(60);
+        else q = q.order('attempts', { ascending: true }).limit(60);
         const { data, error } = await q;
         if (error) { setErr(error.message); return; }
         let list = data || [];
         if (m === 'bank') { const min = list.length ? list[0].attempts : 0; list = [...shuffle(list.filter(r => r.attempts === min)), ...shuffle(list.filter(r => r.attempts !== min))]; }
         if (m === 'saved') list = shuffle(list);
         list = list.slice(0, ITEMS);
-        if (!list.length) setErr(m === 'review' ? 'Nothing to review today. Try 📘 Bank or ✨ New.' : m === 'saved' ? 'You have no favourite questions yet. Tap ☆ after answering one.' : 'There are no questions yet. Add one with + in 🎓 C1 Exam.');
+        if (!list.length) setErr(m === 'review' ? 'Nothing to review today. Try 📘 Bank.' : m === 'saved' ? 'You have no favourite questions yet. Tap ☆ after answering one.' : 'There are no questions yet. Add one with + in 🎓 C1 Exam.');
         setRows(list); setTotal(list.length);
-    }
-
-    // ✨ New: write, check, solve blind and review each question before showing it (V17.27: faults are corrected, see createItem)
-    async function buildNew() {
-        rejectsRef.current = {}; lastProblemRef.current = '';
-        const made = await createItem({
-            ask: p => aiAsk(p, true, { best: true }), // V17.29: large model only, thinking harder
-            examples: () => shuffle(examplesRef.current).slice(0, 6).map(r => r.data),
-            focus: () => presetNew && presetNew.focus ? presetNew.focus : Math.random() < 0.6 ? shuffle(TAGS)[0] : '',
-            avoid: rows.map(r => r.data.key), existing: [...allRef.current, ...rows],
-            status: setGenStatus, alive: () => aliveRef.current,
-            onReject: (stage, problems, item) => { reject(stage); if (problems[0]) lastProblemRef.current = problems[0]; console.log('[Key Word] rejected:', stage, problems, item); }
-        });
-        if (!made) return null;
-        const { d, tags } = made;
-        if (!Array.isArray(d.parts) || d.parts.length !== 2) d.parts = keyHalves(d);
-        const { data: row, error } = await supabase.from('c1_items').insert({ part: 4, source: 'ai', data: { first: d.first, key: d.key, before: d.before || '', after: d.after || '', answer: d.answer, alternatives: d.alternatives, parts: d.parts, explanation: d.explanation || '' }, tags }).select().single();
-        if (error) { reject('could not be saved'); lastProblemRef.current = error.message; return null; }
-        return row;
-    }
-    function reject(why) { rejectsRef.current[why] = (rejectsRef.current[why] || 0) + 1; }
-    async function fillNew() {
-        if (buildingRef.current || noMore || rows.length >= NEW_N || rows.length > idx + 1) return;
-        buildingRef.current = true;
-        const row = await buildNew();
-        buildingRef.current = false;
-        if (!aliveRef.current) return;
-        setGenStatus('');
-        if (row) setRows(prev => prev.length < NEW_N ? [...prev, row] : prev);
-        else { setNoMore(true); setTotal(t => Math.min(t, rows.length)); if (!rows.length || presetNew) setErr(`No question passed every check this time. Stopped by: ${Object.entries(rejectsRef.current).map(([k, n]) => `${k} ×${n}`).join(' · ') || '—'}.${lastProblemRef.current ? ` Last reason: ${lastProblemRef.current.slice(0, 220)}` : ''}`); }
     }
 
     const cur = rows[idx];
     const d = cur && cur.data;
     const number = FIRST_NUMBER + idx;
-    const lastIndex = (mode === 'new' ? (noMore ? rows.length : NEW_N) : total) - 1;
+    const lastIndex = total - 1;
 
     async function check(given) {
         const text = given !== undefined ? given : answer;
@@ -184,7 +134,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
     );
 
     // 🆕 V17.25: no end screen with buttons — a short animated score, then it closes by itself (tap to skip)
-    const leave = () => { if (mode === 'list' || presetNew) { onClose(); return; } setMode(null); setFinished(false); };
+    const leave = () => { if (mode === 'list') { onClose(); return; } setMode(null); setFinished(false); };
     useEffect(() => {
         if (!finished) return;
         if (scores.length <= 1) { leave(); return; }
@@ -198,7 +148,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
             <div className="grid sm:grid-cols-2 gap-3">
                 {MODES.map(m => {
                     const n = counts ? (m.key === 'review' ? counts.review : m.key === 'bank' ? counts.bank : m.key === 'saved' ? counts.saved : null) : null;
-                    const disabled = counts && n === 0 && m.key !== 'new' && m.key !== 'bank';
+                    const disabled = counts && n === 0 && m.key !== 'bank';
                     return (
                         <button key={m.key} onClick={() => start(m.key)} disabled={disabled}
                             className="text-left p-4 rounded-2xl bg-slate-800/70 border border-white/10 hover:border-teal-400/60 disabled:opacity-40 transition-colors">
@@ -228,7 +178,6 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
                         <div className="absolute top-0 bottom-0 w-0.5 bg-white/70" style={{ left: `${Math.round(PASS * 100)}%` }} title="Exam pass level"></div>
                     </div>
                     <p className={`text-sm font-bold mt-3 ${pass ? 'text-green-300' : 'text-orange-300'}`} style={{ animation: 'kwIn .5s 1.6s ease both' }}>{pass ? '✅ Exam pass level (65 % or more)' : 'Below the exam pass level (65 %) — the missed ones come back for review'}</p>
-                    {mode === 'new' && scores.length < NEW_N && <p className="text-xs text-slate-400 mt-2" style={{ animation: 'kwIn .5s 1.9s ease both' }}>Only {scores.length} new question{scores.length === 1 ? '' : 's'} passed the checks this time.</p>}
                     <p className="text-[11px] text-slate-500 mt-6">Tap to close</p>
                 </div>
             </div>
@@ -240,8 +189,8 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
             {header}
             {!cur ? (
                 <div className="p-8 rounded-3xl bg-slate-900 border border-white/10 text-center text-slate-300">
-                    {err ? <><p className="text-orange-300">{err}</p>{mode === 'new' && noMore && <button onClick={() => { setErr(''); setNoMore(false); }} className="mt-4 mr-2 px-6 py-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-bold">↻ Try again</button>}<button onClick={() => (presetNew ? onClose() : setMode(null))} className="mt-4 px-6 py-3 rounded-xl bg-slate-700 text-white font-bold">← Back</button></>
-                        : <span className="animate-pulse">{genStatus || 'Loading…'}</span>}
+                    {err ? <><p className="text-orange-300">{err}</p><button onClick={() => (mode === 'list' ? onClose() : setMode(null))} className="mt-4 px-6 py-3 rounded-xl bg-slate-700 text-white font-bold">← Back</button></>
+                        : <span className="animate-pulse">Loading…</span>}
                 </div>
             ) : (
                 <>
@@ -259,7 +208,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
                                 <p>{d.before} <span className="inline-block min-w-[7rem] border-b-2 border-dotted border-slate-500 px-1 font-bold text-indigo-700">{(result ? result.given : answer.trim()) || '\u00a0'}</span> {d.after}</p>
                             </div>
                         </div>
-                        <span className="absolute top-3 right-4 text-xs font-bold text-slate-400" title="Question in this session">{cur.source === 'ai' ? '✨ ' : ''}{idx + 1}/{Math.max(idx + 1, lastIndex + 1)}</span>
+                        <span className="absolute top-3 right-4 text-xs font-bold text-slate-400" title="Question in this session">{idx + 1}/{Math.max(idx + 1, lastIndex + 1)}</span>
                     </div>
 
                     {!result && (
@@ -297,26 +246,14 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
                                 {(cur.tags || []).length > 0 && <div className="text-xs text-slate-400">Tests: {cur.tags.join(', ')}</div>}
                                 <div className="text-xs font-bold text-teal-200">🔁 Comes back {result.next}</div>
                             </div>
-                            {cur.source === 'ai' && !(d.approved || approved[cur.id]) && !cur.deleted_at && (
-                                <div className="p-3 rounded-xl bg-purple-950/40 border border-purple-400/30 text-sm text-purple-100 flex flex-wrap items-center gap-2">
-                                    <span className="flex-1">✨ Written by the AI. Is this question right, as in the real exam?</span>
-                                    <button onClick={async () => { const data = { ...d, approved: true }; await supabase.from('c1_items').update({ data }).eq('id', cur.id); setApproved(a => ({ ...a, [cur.id]: true })); setRows(prev => prev.map(r => r.id === cur.id ? { ...r, data } : r)); }} className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs">👍 Yes, keep it</button>
-                                    <button onClick={() => setEditing(true)} className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-200 font-bold text-xs">✏️ Fix or delete</button>
-                                </div>
-                            )}
-                            {cur.source === 'ai' && (d.approved || approved[cur.id]) && <div className="text-xs text-purple-200">✨✓ You approved this question.</div>}
                             <div className="flex gap-2">
                                 <button onClick={toggleSave} className={`flex-1 py-3 rounded-xl font-black text-sm ${cur.saved ? 'bg-yellow-500 text-slate-900' : 'bg-slate-700 hover:bg-slate-600 text-white'}`}>{cur.saved ? '⭐ Favourite' : '☆ Add to favourites'}</button>
                                 {!cur.deleted_at ? <button onClick={() => setEditing(true)} title="Edit this question (delete is inside)" className="px-4 py-3 rounded-xl font-bold text-sm bg-slate-800 hover:bg-slate-700 text-slate-200">✏️ Edit</button>
                                     : <span className="px-4 py-3 text-sm text-slate-400">Deleted</span>}
                             </div>
-                            {presetNew && idx >= lastIndex && (
-                                <button onClick={() => { setNoMore(false); setNewN(n => n + 1); setAnswer(''); setResult(null); setErr(''); setIdx(idx + 1); }}
-                                    className="w-full py-3 rounded-2xl bg-purple-700 hover:bg-purple-600 text-white font-black text-sm">✨ Create another</button>
-                            )}
-                            <button autoFocus onClick={next} disabled={mode === 'new' && idx < lastIndex && !rows[idx + 1] && !noMore}
+                            <button autoFocus onClick={next}
                                 className="w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-lg disabled:opacity-60">
-                                {idx >= lastIndex ? (scores.length > 1 ? 'See score ▶' : 'Done ▶') : rows[idx + 1] ? 'Next ▶' : (genStatus || 'Preparing next…')}
+                                {idx >= lastIndex ? (scores.length > 1 ? 'See score ▶' : 'Done ▶') : 'Next ▶'}
                             </button>
                         </div>
                     )}

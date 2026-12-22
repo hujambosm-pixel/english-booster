@@ -69,28 +69,20 @@ export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose, aiAsk
     );
     // rendered on <body> so no parent container (blur, scroll) can sit on top of it
     return createPortal(
-        <div className="fixed inset-0 bg-black/90 flex items-start sm:items-center justify-center p-3 overflow-y-auto" style={{ zIndex: 300 }}>
-            <div className="glass-card rounded-3xl w-full max-w-xl p-5 sm:p-6 space-y-3 my-4">
+        <div className="fixed inset-0 bg-black/90 flex items-center justify-center p-2 sm:p-4" style={{ zIndex: 300 }}>
+            {/* V17.31: fits any screen — title and buttons always visible, two columns on wide screens, only the middle scrolls if needed */}
+            <div className="glass-card rounded-3xl w-full max-w-xl lg:max-w-5xl flex flex-col overflow-hidden" style={{ maxHeight: 'calc(100dvh - 16px)' }}>
+                <div className="px-5 sm:px-6 pt-4 pb-3 border-b border-white/10">
                 <div className="flex items-center justify-between">
                     <h2 className="text-xl font-black main-gradient">{isNew ? '✍️ Add a question' : '✏️ Edit question'}</h2>
-                    <span className="text-xs text-slate-400">{isNew ? '' : row.source === 'ai' ? '✨ · ' : '✍️ · '}Part {row.part || 4} · {(C1_PARTS.find(p => p.part === (row.part || 4)) || {}).name}</span>
+                    <span className="text-xs text-slate-400">Part {row.part || 4} · {(C1_PARTS.find(p => p.part === (row.part || 4)) || {}).name}</span>
                 </div>
+                </div>
+                <div className="flex-1 min-h-0 overflow-y-auto custom-scroll px-5 sm:px-6 py-4 grid grid-cols-1 lg:grid-cols-2 gap-x-6 gap-y-3 items-start">
+                <div className="space-y-3">
                 {field('First sentence', 'first', 2)}
-                {field('Key word', 'key')}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">{field('Before the gap', 'before', 2)}{field('After the gap', 'after', 2)}</div>
-                {field('Answer', 'answer', 1, '3–6 words with the key word')}
-                {field('Also accepted', 'alternatives', 3, 'one per line')}
-                {field('Answer key as printed', 'key_answer', 1, 'optional')}
-                {field('Explanation', 'explanation', 2)}
-                <div>
-                    <span className="text-[11px] uppercase font-black text-slate-400 tracking-widest">Tests</span>
-                    <div className="flex flex-wrap gap-1.5 mt-1">
-                        {TAGS.map(t => (
-                            <button key={t} type="button" onClick={() => setTags(v => v.includes(t) ? v.filter(x => x !== t) : [...v, t])}
-                                className={`px-2 py-1 rounded-lg text-xs font-bold ${tags.includes(t) ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{t}</button>
-                        ))}
-                    </div>
-                </div>
+                <div className="grid grid-cols-[2fr_3fr] gap-3">{field('Key word', 'key')}{field('Answer', 'answer', 1, '3–6 words')}</div>
+                <div className="grid grid-cols-2 gap-3">{field('Before the gap', 'before', 2)}{field('After the gap', 'after', 2)}</div>
                 <div className="text-[11px] uppercase font-black text-slate-400 tracking-widest">Preview — as in the exam</div>
                 <div className="p-3 rounded-xl bg-white text-slate-900 text-sm select-none">{data.first}<div className="text-center font-black my-1">{data.key}</div>{data.before} <b className="text-indigo-700 underline">{data.answer}</b> {data.after}</div>
                 {problem ? <p className="text-sm text-orange-300">⚠ {problem}</p> : <p className="text-sm text-green-300">✓ Follows the Part 4 rules (key word unchanged, 3–6 words)</p>}
@@ -100,10 +92,28 @@ export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose, aiAsk
                         : <div className="mt-2 text-orange-200 text-xs space-y-1">{(aiCheck.problems || []).map((p, i) => <div key={i}>⚠ {p}</div>)}</div>)}
                     {aiCheck && aiCheck.add && aiCheck.add.length > 0 && <div className="mt-1 text-xs text-slate-300">Other answers it would accept: {aiCheck.add.join(' · ')}</div>}
                 </div>}
+                </div>
+                <div className="space-y-3">
+                {field('Also accepted', 'alternatives', 3, 'one per line')}
+                {field('Answer key as printed', 'key_answer', 1, 'optional')}
+                {field('Explanation', 'explanation', 3)}
+                <div>
+                    <span className="text-[11px] uppercase font-black text-slate-400 tracking-widest">Structure</span>
+                    <div className="flex flex-wrap gap-1.5 mt-1">
+                        {TAGS.map(t => (
+                            <button key={t} type="button" onClick={() => setTags(v => v.includes(t) ? v.filter(x => x !== t) : [...v, t])}
+                                className={`px-2 py-1 rounded-lg text-xs font-bold ${tags.includes(t) ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{t}</button>
+                        ))}
+                    </div>
+                </div>
+                </div>
+                </div>
+                <div className="px-5 sm:px-6 py-3 border-t border-white/10">
                 <div className="flex gap-2 pt-1">
                     {!isNew && <button onClick={remove} className="px-4 py-3 rounded-xl bg-red-900/50 hover:bg-red-800 text-red-200 font-bold text-sm">🗑 Delete</button>}
                     <button onClick={onClose} className="flex-1 py-3 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-bold text-sm">Cancel</button>
                     <button onClick={save} disabled={saving || (isNew && !!problem)} className="flex-1 py-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-black text-sm disabled:opacity-50">{saving ? 'Saving…' : 'Save'}</button>
+                </div>
                 </div>
             </div>
         </div>,
@@ -138,17 +148,13 @@ export function c1Status(r) {
     return 'learning';
 }
 const STATUS = { new: ['🆕 Not done', 'text-slate-200'], due: ['🔁 Due today', 'text-orange-300'], learning: ['📈 Learning', 'text-sky-300'], learnt: ['✅ Learnt', 'text-green-300'] };
-const SOURCES = { mine: '✍️ Added by me', ai: '✨ Made by AI' };
-const srcOf = r => r.source === 'ai' ? 'ai' : 'mine';
-const srcIcon = r => r.source === 'ai' ? (r.data && r.data.approved ? '✨✓' : '✨') : '✍️';
-const srcTip = r => r.source === 'ai' ? (r.data && r.data.approved ? 'Made by AI · approved by you' : 'Made by AI · not approved yet') : 'Added by me';
 const marksCls = v => v === 2 ? 'text-green-300' : v === 1 ? 'text-yellow-300' : 'text-red-300';
-const FILTERS0 = { search: '', fav: false, src: '', status: '', tag: '', sort: 'ref' };
+const FILTERS0 = { search: '', fav: false, status: '', tag: '', sort: 'ref' };
 
 // 🆕 V17.20: 🎓 C1 Exam — the list as a table (filters, counter, 🧹, ⭐, ▶ practise the filtered questions)
 function CountReport({ value, onChange }) { useEffect(() => { onChange && onChange(value); }, [value]); return null; }
 
-export default function C1Bank({ supabase, state, onPractise, onCount, onPart, onTag, aiAsk, addRequest, reload }) {
+export default function C1Bank({ supabase, state, onPractise, onCount, onPart, aiAsk, addRequest, reload }) {
     const [part, setPart] = useState(4);
     const [all, setAll] = useState(null);
     const [f, setF] = useState(FILTERS0);
@@ -160,7 +166,6 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, o
 
     useEffect(() => { if (state === 'ready') load(); }, [state, part, reload]); // reload: after practising, keep the filters
     useEffect(() => { onPart && onPart(part); }, [part]);
-    useEffect(() => { onTag && onTag(f.tag); }, [f.tag]);
     // "+ → ✍️ Write it myself" from the header opens an empty editor for the active part
     const addSeen = React.useRef(addRequest); // only a NEW click opens the form (not a remount)
     useEffect(() => { if (addRequest && addRequest !== addSeen.current) { addSeen.current = addRequest; setEditing({ part, data: {}, tags: [] }); } }, [addRequest]);
@@ -198,7 +203,7 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, o
     let list = rows.filter(r => {
         const d = r.data || {};
         return (!q || `${d.first} ${d.key} ${d.before} ${d.after}`.toLowerCase().includes(q)) && (!f.fav || r.saved)
-            && (!f.src || srcOf(r) === f.src) && (!f.status || c1Status(r) === f.status) && (!f.tag || (r.tags || []).includes(f.tag));
+            && (!f.status || c1Status(r) === f.status) && (!f.tag || (r.tags || []).includes(f.tag));
     });
     if (f.sort === 'worst') list = [...list].sort((a, b) => (a.attempts ? a.best_marks ?? 0 : 9) - (b.attempts ? b.best_marks ?? 0 : 9));
     else if (f.sort === 'tries') list = [...list].sort((a, b) => (b.attempts || 0) - (a.attempts || 0));
@@ -244,7 +249,6 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, o
                         <button onClick={() => setF(FILTERS0)} title="Clear filters" className={`p-2.5 rounded-xl ${filtered ? 'bg-teal-700 text-white' : 'bg-slate-800 text-slate-400'} hover:text-white`}><i className="fas fa-broom text-sm"></i></button>
                         <input value={f.search} onChange={e => set('search', e.target.value)} placeholder="Search a sentence or key word…" className="p-2 rounded-xl text-sm flex-1 min-w-[160px]" />
                         <button onClick={() => set('fav', !f.fav)} title="Favourites only" className={`p-2 px-3 rounded-xl text-base ${f.fav ? 'bg-yellow-500/20 border border-yellow-400/60' : 'bg-slate-800 border border-white/10'}`}>{f.fav ? '⭐' : '☆'}</button>
-                        <select value={f.src} onChange={e => set('src', e.target.value)} className={sel}><option value="">All sources</option>{Object.entries(SOURCES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
                         <select value={f.status} onChange={e => set('status', e.target.value)} className={sel}><option value="">All statuses</option>{Object.entries(STATUS).map(([k, v]) => <option key={k} value={k}>{v[0]}</option>)}</select>
                         <select value={f.tag} onChange={e => set('tag', e.target.value)} className={sel}><option value="">All structures</option>{tags.map(t => <option key={t} value={t}>{t}</option>)}</select>
                         <select value={f.sort} onChange={e => set('sort', e.target.value)} className={sel}><option value="ref">Sort: test order</option><option value="due">Sort: next review</option><option value="worst">Sort: lowest best score</option><option value="tries">Sort: most attempts</option></select>
@@ -258,7 +262,7 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, o
                     {/* desktop: table */}
                     <table className="hidden md:table w-full text-sm">
                         <thead className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-md"><tr className="text-[10px] uppercase tracking-widest text-slate-500 text-left border-b border-white/10">
-                            <th className="p-2 w-8">⭐</th><th className="p-2">Question</th><th className="p-2">Structure</th><th className="p-2">Source</th><th className="p-2">Tries</th><th className="p-2">Last</th><th className="p-2">Best</th><th className="p-2">Status</th><th className="p-2"></th>
+                            <th className="p-2 w-8">⭐</th><th className="p-2">Question</th><th className="p-2">Structure</th><th className="p-2">Tries</th><th className="p-2">Last</th><th className="p-2">Best</th><th className="p-2">Status</th><th className="p-2"></th>
                         </tr></thead>
                         <tbody>{list.map(r => { const d = r.data || {}; return (
                             <React.Fragment key={r.id}>
@@ -266,24 +270,23 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, o
                                     <td className="p-2">{star(r)}</td>
                                     <td className="p-2"><div className="text-white">{d.first}</div>{keyLine(d)}</td>
                                     <td className="p-2">{(r.tags || []).map(t => <span key={t} className="inline-block whitespace-nowrap px-2 py-0.5 mr-1 mb-1 rounded-full bg-slate-800 text-slate-300 text-[11px] font-bold">{t}</span>)}</td>
-                                    <td className="p-2 text-base" title={srcTip(r)}>{srcIcon(r)}</td>
                                     <td className="p-2 text-slate-300">{r.attempts || <span className="text-slate-600">0</span>}</td>
                                     <td className="p-2">{mk(r, 'last_marks')}</td><td className="p-2">{mk(r, 'best_marks')}</td>
                                     <td className="p-2">{statusCell(r)}</td>
                                     <td className="p-2">{actions(r)}</td>
                                 </tr>
-                                {open === r.id && <tr><td colSpan={9} className="p-2">{detail(r)}</td></tr>}
+                                {open === r.id && <tr><td colSpan={8} className="p-2">{detail(r)}</td></tr>}
                             </React.Fragment>); })}</tbody>
                     </table>
                     {/* mobile: cards */}
                     <div className="md:hidden space-y-2">{list.map(r => { const d = r.data || {}; return (
                         <div key={r.id} onClick={() => toggle(r.id)} className="p-3 rounded-xl bg-slate-900/60 border border-white/10">
-                            <div className="flex items-center justify-between gap-2"><span className="flex items-center gap-2">{star(r)}<span className="text-sm" title={srcTip(r)}>{srcIcon(r)}</span></span>{statusCell(r)}</div>
+                            <div className="flex items-center justify-between gap-2"><span className="flex items-center gap-2">{star(r)}</span>{statusCell(r)}</div>
                             <div className="text-white text-sm mt-1.5">{d.first}</div>{keyLine(d)}
                             <div className="flex items-center justify-between mt-1.5"><span className="text-[11px] text-slate-400">{(r.tags || []).join(' · ')}{r.attempts ? ` · last ${r.last_marks}/2 · best ${r.best_marks}/2` : ''}</span>{actions(r)}</div>
                             {open === r.id && <div className="mt-2">{detail(r)}</div>}
                         </div>); })}</div>
-                    {all !== null && !list.length && <div className="p-6 text-center text-slate-400 text-sm">{rows.length ? 'No questions match these filters.' : 'No questions yet. Use ✨ New in the Key Word exercise.'}</div>}
+                    {all !== null && !list.length && <div className="p-6 text-center text-slate-400 text-sm">{rows.length ? 'No questions match these filters.' : 'No questions yet. Add one with the + at the top.'}</div>}
                     </div>
 
                     {editing && <C1ItemEditor supabase={supabase} aiAsk={aiAsk} row={editing} onClose={() => setEditing(null)}
