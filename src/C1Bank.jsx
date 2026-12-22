@@ -146,6 +146,8 @@ const marksCls = v => v === 2 ? 'text-green-300' : v === 1 ? 'text-yellow-300' :
 const FILTERS0 = { search: '', fav: false, src: '', status: '', tag: '', sort: 'ref' };
 
 // 🆕 V17.20: 🎓 C1 Exam — the list as a table (filters, counter, 🧹, ⭐, ▶ practise the filtered questions)
+function CountReport({ value, onChange }) { useEffect(() => { onChange && onChange(value); }, [value]); return null; }
+
 export default function C1Bank({ supabase, state, onPractise, onCount, onPart, onTag, aiAsk, addRequest, reload }) {
     const [part, setPart] = useState(4);
     const [all, setAll] = useState(null);
@@ -159,7 +161,6 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, o
     useEffect(() => { if (state === 'ready') load(); }, [state, part, reload]); // reload: after practising, keep the filters
     useEffect(() => { onPart && onPart(part); }, [part]);
     useEffect(() => { onTag && onTag(f.tag); }, [f.tag]);
-    useEffect(() => { if (all && onCount) onCount(all.length); }, [all]);
     // "+ → ✍️ Write it myself" from the header opens an empty editor for the active part
     const addSeen = React.useRef(addRequest); // only a NEW click opens the form (not a remount)
     useEffect(() => { if (addRequest && addRequest !== addSeen.current) { addSeen.current = addRequest; setEditing({ part, data: {}, tags: [] }); } }, [addRequest]);
@@ -224,7 +225,8 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, o
     const toggle = id => { setOpen(open === id ? null : id); setShowAns(false); };
 
     return (
-        <div className="glass-card rounded-2xl h-full overflow-y-auto custom-scroll shadow-2xl p-4 sm:p-6">
+        <div className="glass-card rounded-2xl h-full flex flex-col shadow-2xl p-4 sm:p-6">
+            {/* V17.26: filters stay on top; only the list scrolls (as in My vocabulary) */}
             <div className="flex flex-wrap gap-2 mb-4">
                 {C1_PARTS.map(p => (
                     <button key={p.part} onClick={() => { setPart(p.part); setOpen(null); }}
@@ -251,9 +253,11 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, o
                     {msg && <p className="text-sm mb-2 text-slate-200">{msg}</p>}
                     <p className="text-xs text-slate-400 mb-2">{all === null ? 'Loading…' : `${list.length.toLocaleString()} of ${rows.length.toLocaleString()} questions · ▶ Practise uses the filters`}</p>
 
+                    {all !== null && <CountReport value={list.length} onChange={onCount} />}
+                    <div className="flex-1 min-h-0 overflow-y-auto custom-scroll -mx-1 px-1">
                     {/* desktop: table */}
                     <table className="hidden md:table w-full text-sm">
-                        <thead><tr className="text-[10px] uppercase tracking-widest text-slate-500 text-left border-b border-white/10">
+                        <thead className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-md"><tr className="text-[10px] uppercase tracking-widest text-slate-500 text-left border-b border-white/10">
                             <th className="p-2 w-8">⭐</th><th className="p-2">Question</th><th className="p-2">Structure</th><th className="p-2">Source</th><th className="p-2">Tries</th><th className="p-2">Last</th><th className="p-2">Best</th><th className="p-2">Status</th><th className="p-2"></th>
                         </tr></thead>
                         <tbody>{list.map(r => { const d = r.data || {}; return (
@@ -280,6 +284,7 @@ export default function C1Bank({ supabase, state, onPractise, onCount, onPart, o
                             {open === r.id && <div className="mt-2">{detail(r)}</div>}
                         </div>); })}</div>
                     {all !== null && !list.length && <div className="p-6 text-center text-slate-400 text-sm">{rows.length ? 'No questions match these filters.' : 'No questions yet. Use ✨ New in the Key Word exercise.'}</div>}
+                    </div>
 
                     {editing && <C1ItemEditor supabase={supabase} aiAsk={aiAsk} row={editing} onClose={() => setEditing(null)}
                         onSaved={r => { setAll(prev => prev.some(x => x.id === r.id) ? prev.map(x => x.id === r.id ? r : x) : [...prev, r]); setEditing(null); }}

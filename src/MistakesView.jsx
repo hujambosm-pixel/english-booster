@@ -19,6 +19,8 @@ function Highlight({ text, part, cls }) {
     return <>{s.slice(0, k)}<mark className={cls}>{s.slice(k, k + part.length)}</mark>{s.slice(k + part.length)}</>;
 }
 
+function CountReport({ value, onChange }) { useEffect(() => { onChange && onChange(value); }, [value]); return null; }
+
 export default function MistakesView({ supabase, state, onPractise, contextReady, priorityReady, onCount, reload }) {
     const [rows, setRows] = useState(null);
     const [f, setF] = useState(FILTERS0);
@@ -27,7 +29,6 @@ export default function MistakesView({ supabase, state, onPractise, contextReady
     const set = (k, v) => setF(prev => ({ ...prev, [k]: v }));
 
     useEffect(() => { if (state === 'ready') load(); }, [state, reload]);
-    useEffect(() => { if (rows && onCount) onCount(rows.length); }, [rows]);
     async function load() {
         const { data } = await supabase.from('mistakes').select('*').is('deleted_at', null).limit(2000);
         setRows(data || []);
@@ -116,7 +117,8 @@ export default function MistakesView({ supabase, state, onPractise, contextReady
     const toggle = id => { setOpen(open === id ? null : id); setEdit(null); };
 
     return (
-        <div className="glass-card rounded-2xl h-full overflow-y-auto custom-scroll shadow-2xl p-4 sm:p-6">
+        <div className="glass-card rounded-2xl h-full flex flex-col shadow-2xl p-4 sm:p-6">
+            {/* V17.26: filters stay on top; only the list scrolls (as in My vocabulary) */}
             <div className="flex flex-wrap items-center gap-3 mb-3">
                 <h2 className="text-xl font-black text-white">🩹 My mistakes</h2>
                 {onPractise && <button onClick={() => onPractise(null)} className="p-2 px-4 rounded-xl text-xs font-black uppercase bg-orange-600 hover:bg-orange-500 text-white">▶ Fix it · {due} due</button>}
@@ -145,8 +147,10 @@ export default function MistakesView({ supabase, state, onPractise, contextReady
             </div>
             <p className="text-xs text-slate-400 mb-2">{rows === null ? 'Loading…' : `${list.length} of ${all.length} mistakes`}</p>
 
+                    {rows !== null && <CountReport value={list.length} onChange={onCount} />}
+                    <div className="flex-1 min-h-0 overflow-y-auto custom-scroll -mx-1 px-1">
             <table className="hidden md:table w-full text-sm">
-                <thead><tr className="text-[10px] uppercase tracking-widest text-slate-500 text-left border-b border-white/10">
+                <thead className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-md"><tr className="text-[10px] uppercase tracking-widest text-slate-500 text-left border-b border-white/10">
                     {th('Priority', 'prio')}{th('Mistake')}{th('Your sentence')}{th('Exercise', 'ex')}{th('Type', 'cat')}{th('Made', 'count')}{th('Status')}<th className="p-2"></th>
                 </tr></thead>
                 <tbody>{list.map(r => (
@@ -175,6 +179,7 @@ export default function MistakesView({ supabase, state, onPractise, contextReady
                 </div>
             ))}</div>
             {rows !== null && !list.length && <div className="p-6 text-center text-slate-400 text-sm">{all.length ? 'No mistakes match these filters.' : 'Nothing yet. When an exercise corrects you, choose what to keep in "🩹 For My mistakes".'}</div>}
+                    </div>
         </div>
     );
 }

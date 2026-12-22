@@ -6129,7 +6129,7 @@ Return ONLY the JSON object.`;
                     const tables = { vocabulary_v4: await fetchAllWords() };
                     if (c1State === 'ready') tables.c1_items = await fetchAllWords('c1_items', { withDeleted: true });
                     if (mistakesState === 'ready') tables.mistakes = await fetchAllWords('mistakes', { withDeleted: true }); // 🆕 V17.07
-                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.25', tables };
+                    const backup = { format: 'english-booster-backup', version: 2, exported_at: new Date().toISOString(), app_version: 'v17.26', tables };
                     const link = document.createElement("a");
                     link.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
                     link.download = `Booster_Backup_${getFormattedDate()}.json`; link.click();
@@ -8186,11 +8186,11 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                             <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                                     <h1 className="text-xl sm:text-2xl lg:text-3xl font-black italic main-gradient uppercase tracking-tighter text-center sm:text-left">
-                                        English Booster <span className="version-text">v17.25</span>
+                                        English Booster <span className="version-text">v17.26</span>
                                     </h1>
                                     {/* 🆕 V11.60: Reorganized header - title and buttons in mobile */}
                                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 lg:gap-3 bg-slate-800/50 p-2 px-3 lg:px-4 sm:ml-4 lg:ml-8 rounded-2xl border border-white/5 shadow-lg w-full sm:w-auto">
-                                        <span title={mainView === 'c1' ? 'Questions in this part' : mainView === 'mistakes' ? 'Mistakes in your list' : 'Words in your list'}
+                                        <span title={mainView === 'c1' ? 'Questions shown (with the filters)' : mainView === 'mistakes' ? 'Mistakes shown (with the filters)' : 'Words in your list'}
                                             className={`text-base lg:text-lg font-black tracking-wider ${mainView === 'c1' ? 'text-teal-300' : mainView === 'mistakes' ? 'text-orange-300' : 'text-indigo-400'}`}>
                                             {mainView === 'c1' ? (c1Count ?? '…') : mainView === 'mistakes' ? (mistakesCount ?? '…') : totalCount}</span>
                                         
@@ -8202,7 +8202,7 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                                                     <div className="px-3 pt-1.5 pb-1 text-[11px] text-slate-400">Add to 🎓 C1 Exam · Part {c1Part}</div>
                                                     <button onClick={() => { setC1AddMenu(false); setC1AddRequest(n => n + 1); }} className="block w-full text-left px-3 py-2 rounded-lg hover:bg-teal-900/50">
                                                         <b className="block text-sm text-white">✍️ Write it myself</b><span className="text-xs text-slate-400">Type a question from a book or a past paper</span></button>
-                                                    <button onClick={() => { setC1AddMenu(false); setC1AiDialog({ count: 6, focus: KW_TAGS.includes(c1Tag) ? c1Tag : '' }); }} className="block w-full text-left px-3 py-2 rounded-lg hover:bg-teal-900/50">
+                                                    <button onClick={() => { setC1AddMenu(false); setC1AiDialog({ count: 1, focus: KW_TAGS.includes(c1Tag) ? c1Tag : '' }); }} className="block w-full text-left px-3 py-2 rounded-lg hover:bg-teal-900/50">
                                                         <b className="block text-sm text-white">✨ Create with AI</b><span className="text-xs text-slate-400">New questions modelled on yours, checked strictly, then practised</span></button>
                                                 </div>
                                             )}
@@ -12229,17 +12229,15 @@ Respond ONLY in this exact JSON format (no markdown, no backticks):
                     {c1AiDialog && (
                             <div className="fixed inset-0 bg-black/85 flex items-start sm:items-center justify-center p-3 overflow-y-auto" style={{ zIndex: 200 }} onClick={() => setC1AiDialog(null)}>
                                 <div className="glass-card rounded-3xl w-full max-w-xl p-5 sm:p-6 space-y-4" onClick={e => e.stopPropagation()}>
-                                    <h2 className="text-xl font-black main-gradient">✨ Create questions with AI</h2>
-                                    <p className="text-xs text-slate-300 leading-snug">Part {c1Part} · Key Word Transformation. The AI writes new questions modelled on yours. The app checks the Cambridge rules, two solvers answer each one without seeing the key, an editor and a second examiner look for any problem, and near-copies of your questions are rejected. Only the ones that pass every check are saved (✨) and you practise them straight away. After each one you can approve it (👍) or fix it.</p>
+                                    <h2 className="text-xl font-black main-gradient">✨ Create a question with AI</h2>
+                                    <p className="text-xs text-slate-300 leading-snug">Part {c1Part} · Key Word Transformation. The AI writes new questions modelled on yours. The app checks the Cambridge rules, two solvers answer each one without seeing the key, an editor and a second examiner look for any problem, and near-copies of your questions are rejected. It is created one at a time: if it passes every check it is saved (✨) and you practise it straight away, then you can approve it (👍), fix it, or create another.</p>
                                     {c1Part !== 4 ? <p className="text-sm text-orange-300">Part {c1Part} isn't available yet.</p> : <>
-                                        <div><div className="text-[11px] uppercase font-black text-slate-400 tracking-widest mb-1.5">How many</div>
-                                            <div className="flex gap-2">{[3, 6, 10].map(n => <button key={n} onClick={() => setC1AiDialog(d => ({ ...d, count: n }))} className={`px-4 py-2 rounded-full text-sm font-black ${c1AiDialog.count === n ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{n}</button>)}</div></div>
                                         <div><div className="text-[11px] uppercase font-black text-slate-400 tracking-widest mb-1.5">Focus on a structure</div>
                                             <div className="flex flex-wrap gap-1.5">{['', ...KW_TAGS].map(t => <button key={t || 'mix'} onClick={() => setC1AiDialog(d => ({ ...d, focus: t }))} className={`px-3 py-1.5 rounded-full text-xs font-bold ${c1AiDialog.focus === t ? 'bg-teal-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{t || '🎲 Mixed'}</button>)}</div></div>
                                     </>}
                                     <div className="grid grid-cols-2 gap-2">
                                         <button onClick={() => setC1AiDialog(null)} className="py-3 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-black text-sm uppercase">Cancel</button>
-                                        <button disabled={c1Part !== 4} onClick={() => { setKeyWordNew({ ...c1AiDialog }); setKeyWordIds(null); setC1AiDialog(null); setShowKeyWord(true); }} className="py-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-black text-sm uppercase disabled:opacity-40">✨ Create and practise</button>
+                                        <button disabled={c1Part !== 4} onClick={() => { setKeyWordNew({ ...c1AiDialog }); setKeyWordIds(null); setC1AiDialog(null); setShowKeyWord(true); }} className="py-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-black text-sm uppercase disabled:opacity-40">✨ Create it</button>
                                     </div>
                                 </div>
                             </div>

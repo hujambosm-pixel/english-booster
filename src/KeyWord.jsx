@@ -16,7 +16,10 @@ const shuffle = a => { const b = [...a]; for (let i = b.length - 1; i > 0; i--) 
 const endOfToday = () => { const d = new Date(); d.setHours(23, 59, 59, 999); return d.toISOString(); };
 
 export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, presetNew = null }) {
-    const NEW_N = (presetNew && presetNew.count) || ITEMS; // 🆕 V17.24: "+ → ✨ Create with AI" chooses how many and the structure
+    // 🆕 V17.26: "+ → ✨ Create with AI" makes ONE question at a time ("✨ Create another" after answering it)
+    const [newN, setNewN] = useState(presetNew ? 1 : ITEMS);
+    const NEW_N = newN;
+    const rejectsRef = useRef({});
     const [mode, setMode] = useState(null);
     const [counts, setCounts] = useState(null);
     const [rows, setRows] = useState([]);          // c1_items rows for this session
@@ -55,7 +58,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
         if (!list.length) setErr('No questions to practise with these filters.');
         setRows(list); setTotal(list.length);
     }
-    useEffect(() => { if (mode === 'new') fillNew(); }, [mode, idx, rows.length]);
+    useEffect(() => { if (mode === 'new') fillNew(); }, [mode, idx, rows.length, newN]);
     useEffect(() => { if (rows[idx] && !result) setTimeout(() => inputRef.current && inputRef.current.focus(), 50); }, [idx, rows.length, result]);
 
     const base = () => supabase.from('c1_items').select('*').eq('part', 4).is('deleted_at', null);
@@ -93,6 +96,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
 
     // ✨ New: write, check, solve blind and review each question before showing it
     async function buildNew() {
+        rejectsRef.current = {};
         const ex = examplesRef.current;
         const avoid = rows.map(r => r.data.key);
         for (let tryNo = 0; tryNo < 8; tryNo++) {
@@ -106,30 +110,31 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
                 d.key = String(d.key || '').normalize('NFKC').replace(/[^A-Za-z]/g, '').toUpperCase();
                 d.alternatives = (d.alternatives || []).filter(a => a && !sameAnswer(a, d.answer));
                 const bad = checkItem(d);
-                if (bad) { console.log('[Key Word] rejected by the rules:', bad, d); continue; }
-                if (nearDuplicate(d, [...allRef.current, ...rows])) { console.log('[Key Word] too close to a question already in the bank', d); continue; }
+                if (bad) { reject('rules'); console.log('[Key Word] rejected by the rules:', bad, d); continue; }
+                if (nearDuplicate(d, [...allRef.current, ...rows])) { reject('too close to one you have'); console.log('[Key Word] too close to a question already in the bank', d); continue; }
                 setGenStatus('Checking it has one clear answer…');
                 const solved = String(((await aiAsk(solvePrompt(d))) || {}).answer || '');
                 // V17.24: a second blind solve — both solvers must land on an accepted answer
-                const solved2 = String(((await aiAsk(solvePrompt({ ...d, first: d.first }) + '\n(Think step by step about meaning and grammar before answering.)')) || {}).answer || '');
+                const solved2 = String(((await aiAsk(solvePrompt(d, true))) || {}).answer || '');
                 const rev = await aiAsk(reviewPrompt(d, solved));
-                if (!rev || rev.ok !== true) { console.log('[Key Word] rejected by the editor:', rev && rev.problems, d); continue; }
+                if (!rev || rev.ok !== true) { reject('editor'); console.log('[Key Word] rejected by the editor:', rev && rev.problems, d); continue; }
                 const extra = (rev.add_alternatives || []).filter(a => a && hasKeyWord(a, d.key) && countWords(a) >= 3 && countWords(a) <= 6 && !acceptedAnswers(d).some(x => sameAnswer(x, a)));
                 d.alternatives = [...d.alternatives, ...extra];
-                if (solved && !acceptedAnswers(d).some(x => sameAnswer(x, solved))) { console.log('[Key Word] the solver found another answer the editor did not accept:', solved, d); continue; }
-                if (!solved || !solved2 || !acceptedAnswers(d).some(x => sameAnswer(x, solved2))) { console.log('[Key Word] the second solver did not reach an accepted answer:', solved2, d); continue; }
+                if (solved && !acceptedAnswers(d).some(x => sameAnswer(x, solved))) { reject('more than one answer'); console.log('[Key Word] the solver found another answer the editor did not accept:', solved, d); continue; }
+                if (!solved || !solved2 || !acceptedAnswers(d).some(x => sameAnswer(x, solved2))) { reject('solvers disagreed'); console.log('[Key Word] the second solver did not reach an accepted answer:', solved2, d); continue; }
                 setGenStatus('Final check by a second examiner…');
                 const ver = await aiAsk(verifyPrompt(d));
-                if (!ver || ver.ok !== true) { console.log('[Key Word] rejected by the final check:', ver && ver.reasons, d); continue; }
+                if (!ver || ver.ok !== true) { reject('final examiner'); console.log('[Key Word] rejected by the final check:', ver && ver.reasons, d); continue; }
                 const tags = (Array.isArray(rev.tags) && rev.tags.length ? rev.tags : Array.isArray(d.tags) ? d.tags : []).filter(t => TAGS.includes(t)).slice(0, 2);
                 if (!Array.isArray(d.parts) || d.parts.length !== 2) d.parts = keyHalves(d);
                 const { data: row, error } = await supabase.from('c1_items').insert({ part: 4, source: 'ai', data: { first: d.first, key: d.key, before: d.before || '', after: d.after || '', answer: d.answer, alternatives: d.alternatives, parts: d.parts, explanation: d.explanation || '' }, tags }).select().single();
                 if (error) throw error;
                 return row;
-            } catch (e) { console.warn('[Key Word] generation failed', e); }
+            } catch (e) { reject('AI not answering: ' + String((e && e.message) || e).slice(0, 80)); console.warn('[Key Word] generation failed', e); }
         }
         return null;
     }
+    function reject(why) { rejectsRef.current[why] = (rejectsRef.current[why] || 0) + 1; }
     async function fillNew() {
         if (buildingRef.current || noMore || rows.length >= NEW_N || rows.length > idx + 1) return;
         buildingRef.current = true;
@@ -138,7 +143,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
         if (!aliveRef.current) return;
         setGenStatus('');
         if (row) setRows(prev => prev.length < NEW_N ? [...prev, row] : prev);
-        else { setNoMore(true); setTotal(t => Math.min(t, rows.length)); if (!rows.length) setErr('The AI could not write a question strict enough right now. Try again later, or use 📘 Bank.'); }
+        else { setNoMore(true); setTotal(t => Math.min(t, rows.length)); if (!rows.length || presetNew) setErr(`No question passed every check this time (8 tries). Rejected by: ${Object.entries(rejectsRef.current).map(([k, n]) => `${k} ×${n}`).join(' · ') || '—'}. Try again, or choose 🎲 Mixed if a structure was chosen.`); }
     }
 
     const cur = rows[idx];
@@ -257,7 +262,7 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
             {header}
             {!cur ? (
                 <div className="p-8 rounded-3xl bg-slate-900 border border-white/10 text-center text-slate-300">
-                    {err ? <><p className="text-orange-300">{err}</p><button onClick={() => setMode(null)} className="mt-4 px-6 py-3 rounded-xl bg-slate-700 text-white font-bold">← Back</button></>
+                    {err ? <><p className="text-orange-300">{err}</p><button onClick={() => (presetNew ? onClose() : setMode(null))} className="mt-4 px-6 py-3 rounded-xl bg-slate-700 text-white font-bold">← Back</button></>
                         : <span className="animate-pulse">{genStatus || 'Loading…'}</span>}
                 </div>
             ) : (
@@ -327,9 +332,13 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null, pr
                                 {!cur.deleted_at ? <button onClick={() => setEditing(true)} title="Edit this question (delete is inside)" className="px-4 py-3 rounded-xl font-bold text-sm bg-slate-800 hover:bg-slate-700 text-slate-200">✏️ Edit</button>
                                     : <span className="px-4 py-3 text-sm text-slate-400">Deleted</span>}
                             </div>
+                            {presetNew && idx >= lastIndex && (
+                                <button onClick={() => { setNoMore(false); setNewN(n => n + 1); setAnswer(''); setResult(null); setErr(''); setIdx(idx + 1); }}
+                                    className="w-full py-3 rounded-2xl bg-purple-700 hover:bg-purple-600 text-white font-black text-sm">✨ Create another</button>
+                            )}
                             <button autoFocus onClick={next} disabled={mode === 'new' && idx < lastIndex && !rows[idx + 1] && !noMore}
                                 className="w-full py-4 rounded-2xl bg-teal-600 hover:bg-teal-500 text-white font-black uppercase text-lg disabled:opacity-60">
-                                {idx >= lastIndex ? 'See score ▶' : rows[idx + 1] ? 'Next ▶' : (genStatus || 'Preparing next…')}
+                                {idx >= lastIndex ? (presetNew ? (scores.length > 1 ? 'Done — see score ▶' : 'Done ▶') : 'See score ▶') : rows[idx + 1] ? 'Next ▶' : (genStatus || 'Preparing next…')}
                             </button>
                         </div>
                     )}

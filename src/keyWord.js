@@ -138,8 +138,8 @@ export function checkItem(d) {
     return null;
 }
 
-export function solvePrompt(d) {
-    return `Solve this Cambridge C1 Advanced key word transformation. Use between three and six words, including the word given, which you must not change.
+export function solvePrompt(d, careful = false) {
+    return `Solve this Cambridge C1 Advanced key word transformation. Use between three and six words, including the word given, which you must not change.${careful ? '\nWork it out carefully: the second sentence must keep exactly the meaning and tense of the first. Contractions count as two words.' : ''}
 
 ${d.first}
 ${String(d.key).toUpperCase()}
