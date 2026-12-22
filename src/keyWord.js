@@ -175,7 +175,7 @@ ${d.first}
 ${String(d.key).toUpperCase()}
 ${d.before} ______ ${d.after}
 
-ANSWER KEY: "${d.answer}"${(d.alternatives || []).length ? `; also accepted: ${d.alternatives.map(x => `"${x}"`).join(', ')}` : ''}${d.key_answer ? ` (key as printed: ${d.key_answer})` : ''}
+ANSWER KEY: "${d.answer}"${(d.alternatives || []).length ? `; also accepted: ${d.alternatives.map(x => `"${x}"`).join(', ')}` : ''}
 ${Array.isArray(d.parts) && d.parts.length === 2 ? `Mark scheme parts: "${d.parts[0]}" (1 mark) + "${d.parts[1]}" (1 mark).` : 'Split the key into the TWO parts a Cambridge mark scheme would use (1 mark each).'}
 
 CANDIDATE'S ANSWER: "${answer}"

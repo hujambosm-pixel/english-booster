@@ -22,7 +22,7 @@ export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose, aiAsk
     const d0 = row.data || {};
     const [f, setF] = useState({
         first: d0.first || '', key: d0.key || '', before: d0.before || '', answer: d0.answer || '', after: d0.after || '',
-        alternatives: (d0.alternatives || []).join('\n'), key_answer: d0.key_answer || '', explanation: d0.explanation || ''
+        alternatives: (d0.alternatives || []).join('\n'), explanation: d0.explanation || ''
     });
     const [saving, setSaving] = useState(false);
     const set = k => e => setF(prev => ({ ...prev, [k]: e.target.value }));
@@ -93,9 +93,8 @@ export function C1ItemEditor({ supabase, row, onSaved, onDeleted, onClose, aiAsk
                 </div>}
                 </div>
                 <div className="space-y-3">
-                {field('Also accepted', 'alternatives', 3, 'one per line')}
-                {field('Answer key as printed', 'key_answer', 1, 'optional')}
-                {field('Explanation', 'explanation', 3)}
+                {field('Also accepted', 'alternatives', 4, 'one per line')}
+                {field('Explanation', 'explanation', 4)}
                 </div>
                 </div>
                 <div className="px-5 sm:px-6 py-3 border-t border-white/10">

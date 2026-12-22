@@ -240,7 +240,6 @@ export default function KeyWord({ supabase, aiAsk, onClose, presetIds = null }) 
                             </div>
                             <div className="p-4 rounded-2xl bg-slate-800/70 border border-white/10 text-sm space-y-2">
                                 <div className="text-white">✅ {d.before} <b className="text-teal-300 underline decoration-dotted">{d.answer}</b> {d.after}</div>
-                                {d.key_answer && d.key_answer !== d.answer && <div className="text-slate-300">📄 Answer key: <b>{d.key_answer}</b></div>}
                                 {(d.alternatives || []).length > 0 && <div className="text-slate-300">Also accepted: {d.alternatives.join(' · ')}</div>}
                                 {d.explanation && <div className="text-slate-300">💡 {d.explanation}</div>}
                                 <div className="text-xs font-bold text-teal-200">🔁 Comes back {result.next}</div>
